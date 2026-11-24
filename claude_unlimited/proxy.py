@@ -91,6 +91,7 @@ def build_upstream_request(
     inbound_body: bytes,
     *,
     claude_effort: Optional[str] = None,
+    parsed: Optional[dict] = None,
 ) -> UpstreamRequest:
     """`claude_effort`, when given, is written to `output_config.effort` on a
     /v1/messages body for oauth- and api-kind Profiles — the Claude side of a
@@ -111,10 +112,17 @@ def build_upstream_request(
         headers["x-api-key"] = credential
 
     body = inbound_body
-    if profile.kind == "oauth" and profile.account_uuid and _is_messages_path(path) and inbound_body:
-        body = _rewrite_account_uuid(body, profile.account_uuid)
-    if claude_effort and profile.kind in ("oauth", "api") and _is_messages_path(path) and body:
-        body = _inject_output_effort(body, claude_effort)
+    need_uuid = (profile.kind == "oauth" and bool(profile.account_uuid)
+                 and _is_messages_path(path) and bool(inbound_body))
+    need_effort = (bool(claude_effort) and profile.kind in ("oauth", "api")
+                   and _is_messages_path(path) and bool(inbound_body))
+    if need_uuid or need_effort:
+        body = _rewrite_messages_body(
+            inbound_body,
+            account_uuid=profile.account_uuid if need_uuid else None,
+            claude_effort=claude_effort if need_effort else None,
+            parsed=parsed,
+        )
 
     if body is not inbound_body:
         headers["Content-Length"] = str(len(body))
@@ -123,96 +131,115 @@ def build_upstream_request(
     return UpstreamRequest(url=f"{base_url}{path}", method=method, headers=headers, body=body)
 
 
-def _inject_output_effort(body: bytes, effort: str) -> bytes:
+def _rewrite_messages_body(
+    body: bytes,
+    *,
+    account_uuid: Optional[str] = None,
+    claude_effort: Optional[str] = None,
+    parsed: Optional[dict] = None,
+) -> bytes:
+    """Apply account_uuid rewrite and/or output_config.effort injection in a
+    single JSON pass (reusing `parsed` when the caller already decoded the
+    body, and re-serializing at most once — never if nothing changed)."""
+    if parsed is None:
+        try:
+            parsed = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return body
+    if not isinstance(parsed, dict):
+        return body
+
+    work: Optional[dict] = None
+    uuid_rewritten = False
+
+    if account_uuid:
+        metadata = parsed.get("metadata")
+        user_id_raw = metadata.get("user_id") if isinstance(metadata, dict) else None
+        if isinstance(user_id_raw, str):
+            try:
+                user_id_obj = json.loads(user_id_raw)
+            except json.JSONDecodeError:
+                user_id_obj = None
+            if isinstance(user_id_obj, dict) and "account_uuid" in user_id_obj:
+                if user_id_obj["account_uuid"] != account_uuid:
+                    work = dict(parsed)
+                    meta_copy = dict(metadata)
+                    uid_copy = dict(user_id_obj)
+                    uid_copy["account_uuid"] = account_uuid
+                    try:
+                        meta_copy["user_id"] = json.dumps(uid_copy)
+                    except (TypeError, ValueError) as exc:
+                        raise AccountUuidRewriteError(
+                            f"Failed to re-serialize body after account_uuid rewrite: {exc}") from exc
+                    work["metadata"] = meta_copy
+                    uuid_rewritten = True
+
+    if claude_effort:
+        src = work if work is not None else parsed
+        existing_oc = src.get("output_config")
+        if not (isinstance(existing_oc, dict) and existing_oc.get("effort") == claude_effort):
+            if work is None:
+                work = dict(parsed)
+            oc_copy = dict(existing_oc) if isinstance(existing_oc, dict) else {}
+            oc_copy["effort"] = claude_effort
+            work["output_config"] = oc_copy
+
+    if work is None:
+        return body
+
+    try:
+        return json.dumps(work, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        if uuid_rewritten:
+            raise AccountUuidRewriteError(
+                f"Failed to re-serialize body after account_uuid rewrite: {exc}") from exc
+        return body
+
+
+def _inject_output_effort(body: bytes, effort: str, *, parsed: Optional[dict] = None) -> bytes:
     """Set `output_config.effort` on a Messages request, MERGING into any
     existing output_config (never clobbering a structured-output config). The
     body is passed through untouched if it isn't a JSON object or can't be
     re-serialized — a reasoning-effort nicety must never fail a real request."""
-    try:
-        parsed = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return body
-    if not isinstance(parsed, dict):
-        return body
-    output_config = parsed.get("output_config")
-    if not isinstance(output_config, dict):
-        output_config = {}
-    output_config["effort"] = effort
-    parsed["output_config"] = output_config
-    try:
-        return json.dumps(parsed).encode("utf-8")
-    except (TypeError, ValueError):
-        return body
+    return _rewrite_messages_body(body, claude_effort=effort, parsed=parsed)
 
 
-def _rewrite_account_uuid(body: bytes, account_uuid: str) -> bytes:
-    try:
-        parsed = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        # Not JSON, so nothing to rewrite. Deliberately not an error: some
-        # requests have no body worth touching.
-        return body
-
-    if not isinstance(parsed, dict):
-        return body
-
-    metadata = parsed.get("metadata")
-    if not isinstance(metadata, dict):
-        return body
-
-    user_id_raw = metadata.get("user_id")
-    if not isinstance(user_id_raw, str):
-        # Shape doesn't match the expected one; pass through unrewritten
-        # rather than guessing (see module docstring).
-        return body
-
-    try:
-        user_id_obj = json.loads(user_id_raw)
-    except json.JSONDecodeError:
-        return body
-
-    if not isinstance(user_id_obj, dict) or "account_uuid" not in user_id_obj:
-        return body
-
-    # Preserve every other field in the nested object (e.g. a session id);
-    # only the account_uuid value changes.
-    user_id_obj["account_uuid"] = account_uuid
-    try:
-        metadata["user_id"] = json.dumps(user_id_obj)
-        return json.dumps(parsed).encode("utf-8")
-    except (TypeError, ValueError) as exc:
-        raise AccountUuidRewriteError(f"Failed to re-serialize body after account_uuid rewrite: {exc}") from exc
+def _rewrite_account_uuid(body: bytes, account_uuid: str, *, parsed: Optional[dict] = None) -> bytes:
+    return _rewrite_messages_body(body, account_uuid=account_uuid, parsed=parsed)
 
 
-def request_model(body: bytes) -> Optional[str]:
+def request_model(body: bytes, *, parsed: Optional[dict] = None) -> Optional[str]:
     """The body's top-level "model" field, or None if the body isn't a JSON
     object with a string one. gateway.py uses it to decide whether a
     fallback-to-default-model retry is possible for this request."""
-    try:
-        parsed = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return None
+    if parsed is None:
+        try:
+            parsed = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return None
     if not isinstance(parsed, dict):
         return None
     model = parsed.get("model")
     return model if isinstance(model, str) else None
 
 
-def rewrite_model(body: bytes, model: str) -> bytes:
+def rewrite_model(body: bytes, model: str, *, parsed: Optional[dict] = None) -> bytes:
     """Swaps the body's top-level "model" field for `model`.
 
     Backs an api-kind Profile's default_model fallback: a request for a
     model that Profile's key has no access to is retried once with the
     Profile's configured default, instead of surfacing a misleading "needs
     re-authentication" (see gateway.py's _maybe_retry_with_default_model)."""
-    try:
-        parsed = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return body
+    if parsed is None:
+        try:
+            parsed = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return body
     if not isinstance(parsed, dict) or "model" not in parsed:
         return body
-    parsed["model"] = model
-    return json.dumps(parsed).encode("utf-8")
+    work = dict(parsed)
+    work["model"] = model
+    return json.dumps(work, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def filter_response_headers(headers: dict[str, str]) -> dict[str, str]:

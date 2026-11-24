@@ -44,9 +44,9 @@ MAIN_AGENT = "main"
 # Bounds. A branch is one conversation (main agent or one subagent); a
 # reasoning entry is one model turn's reasoning items.
 MAX_BRANCHES = 512
-MAX_REASONING_ENTRIES = 4096
-MAX_REASONING_BYTES = 64 * 1024 * 1024
-REASONING_TTL_SECONDS = 12 * 3600
+MAX_REASONING_ENTRIES = 1024
+MAX_REASONING_BYTES = 16 * 1024 * 1024
+REASONING_TTL_SECONDS = 4 * 3600
 
 _lock = threading.Lock()
 
@@ -193,6 +193,14 @@ def remember_reasoning(profile_id: str, model: str, anchors: list[str], items: l
     size = sum(len(i.get("encrypted_content") or "") for i in items)
     now = time.monotonic()
     with _lock:
+        # Evict TTL-expired entries from the oldest end of the OrderedDict so
+        # idle encrypted reasoning blobs don't sit pinned in memory for hours.
+        while _reasoning:
+            oldest_key = next(iter(_reasoning))
+            if now - _reasoning[oldest_key][0] <= REASONING_TTL_SECONDS:
+                break
+            _, (_, _, dropped) = _reasoning.popitem(last=False)
+            _reasoning_bytes -= dropped
         for anchor in anchors:
             key = (profile_id, model, anchor)
             old = _reasoning.pop(key, None)

@@ -14,11 +14,28 @@ import http.client
 import json
 import math
 import re
+import ssl
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Iterator, Optional
 from urllib.parse import urlsplit
+
+_REAL_HTTPS_CONNECTION = http.client.HTTPSConnection
+_SSL_CONTEXT_LOCK = threading.Lock()
+_SSL_CONTEXT: Optional[ssl.SSLContext] = None
+
+
+def _default_ssl_context() -> ssl.SSLContext:
+    """Shared default SSLContext so upstream HTTPS requests do not re-read and
+    parse the system CA bundle on every connection."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
 
 from . import activity, net_scope
 from .observation import ShortRateLimit, classify
@@ -146,6 +163,9 @@ def send(req: UpstreamRequest, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> Upst
         # A model server on this machine or on the LAN: the request never
         # leaves the local network, so there is nobody new to hide it from.
         conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout)
+    elif http.client.HTTPSConnection is _REAL_HTTPS_CONNECTION:
+        conn = http.client.HTTPSConnection(
+            parts.hostname, parts.port or 443, timeout=timeout, context=_default_ssl_context())
     else:
         conn = http.client.HTTPSConnection(parts.hostname, parts.port or 443, timeout=timeout)
     path = parts.path or "/"

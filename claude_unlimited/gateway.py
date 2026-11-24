@@ -66,6 +66,8 @@ from .upstream import (
 )
 from .upstream import send_with_retry as real_send
 
+_REAL_OPENAI_BRIDGE_RUN = openai_bridge.run
+
 MAX_ROTATION_ATTEMPTS = 4  # bounded — never loop the whole pool forever on a bad run
 
 # How long an idle branch keeps its account pin. A pin is only a routing
@@ -182,16 +184,16 @@ def _is_model_refusal(status: int, error_body: bytes) -> bool:
     return b"model" in text and any(marker in text for marker in _MODEL_REFUSAL_MARKERS)
 
 
-def _force_model_body(profile: "Profile", body: bytes) -> Optional[bytes]:
+def _force_model_body(profile: "Profile", body: bytes, *, parsed: Optional[dict] = None) -> Optional[bytes]:
     """An api Profile with force_model sends that model on every request,
     whatever the client asked for. None when nothing is forced, or the body
     has no model to replace (token counting, other side calls)."""
     if profile.kind != "api" or not getattr(profile, "force_model", None):
         return None
-    requested = request_model(body)
+    requested = request_model(body, parsed=parsed)
     if requested is None or requested == profile.force_model:
         return None
-    return rewrite_model(body, profile.force_model)
+    return rewrite_model(body, profile.force_model, parsed=parsed)
 
 
 def _restorable_usage_fields(persisted: Optional[dict], now: datetime) -> dict:
@@ -262,7 +264,8 @@ def _eco_mode_of(stats) -> Optional[str]:
     return getattr(stats, "tier", None)
 
 
-def _eco_compact(body: bytes, tier: str) -> tuple[bytes, "eco.CompactionStats"]:
+def _eco_compact(body: bytes, tier: str, *, parsed: Optional[dict] = None,
+                 parsed_out: Optional[list] = None) -> tuple[bytes, "eco.CompactionStats"]:
     """Compact tool output before the request leaves the daemon.
 
     Fails open at every step (invariant 5): a body that will not parse, a
@@ -275,10 +278,11 @@ def _eco_compact(body: bytes, tier: str) -> tuple[bytes, "eco.CompactionStats"]:
     """
     if tier == "off" or not body:
         return body, eco.CompactionStats()
-    try:
-        parsed = json.loads(body)
-    except (ValueError, TypeError):
-        return body, eco.CompactionStats()
+    if parsed is None:
+        try:
+            parsed = json.loads(body)
+        except (ValueError, TypeError):
+            return body, eco.CompactionStats()
     try:
         new_body, stats = eco.compact_request(parsed, tier)
     except Exception:
@@ -298,10 +302,14 @@ def _eco_compact(body: bytes, tier: str) -> tuple[bytes, "eco.CompactionStats"]:
         # re-serialised body is not smaller, send the original and claim
         # nothing. A reported saving must be a real one.
         return body, eco.CompactionStats()
+    if parsed_out is not None and isinstance(new_body, dict):
+        parsed_out[:] = [new_body]
     return encoded, stats
 
 
-def _speech_apply(body: bytes, stats: "eco.CompactionStats", level: str) -> tuple[bytes, "eco.CompactionStats"]:
+def _speech_apply(body: bytes, stats: "eco.CompactionStats", level: str, *,
+                  parsed: Optional[dict] = None,
+                  parsed_out: Optional[list] = None) -> tuple[bytes, "eco.CompactionStats"]:
     """Primitive speech: add its instruction to an agent turn's system prompt.
 
     Fails open exactly like ECO — a body that will not parse or re-serialise
@@ -310,8 +318,8 @@ def _speech_apply(body: bytes, stats: "eco.CompactionStats", level: str) -> tupl
     if level == "off" or not body:
         return body, stats
     try:
-        parsed = json.loads(body)
-        new_body, added = speech.apply(parsed, level)
+        obj = parsed if parsed is not None else json.loads(body)
+        new_body, added = speech.apply(obj, level)
         if not added:
             return body, stats
         encoded = json.dumps(new_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -321,10 +329,13 @@ def _speech_apply(body: bytes, stats: "eco.CompactionStats", level: str) -> tupl
     if not stats.touched:
         stats = eco.CompactionStats()
     object.__setattr__(stats, "speech", level)
+    if parsed_out is not None and isinstance(new_body, dict):
+        parsed_out[:] = [new_body]
     return encoded, stats
 
 
-def _drop_empty_text_blocks(body: bytes) -> bytes:
+def _drop_empty_text_blocks(body: bytes, *, parsed: Optional[dict] = None,
+                            parsed_out: Optional[list] = None) -> bytes:
     """Remove empty text blocks from a request before it is forwarded.
 
     Anthropic rejects a request carrying one outright — `400 messages: text
@@ -344,10 +355,11 @@ def _drop_empty_text_blocks(body: bytes) -> bytes:
     """
     if not body:
         return body
-    try:
-        parsed = json.loads(body)
-    except (ValueError, TypeError):
-        return body
+    if parsed is None:
+        try:
+            parsed = json.loads(body)
+        except (ValueError, TypeError):
+            return body
     if not isinstance(parsed, dict):
         return body
 
@@ -356,6 +368,7 @@ def _drop_empty_text_blocks(body: bytes) -> bytes:
                     and not (block.get("text") or "").strip())
 
     changed = False
+    new_messages = None
     messages = parsed.get("messages")
     if isinstance(messages, list):
         kept_messages = []
@@ -370,23 +383,32 @@ def _drop_empty_text_blocks(body: bytes) -> bytes:
                     message = {**message, "content": kept}
             kept_messages.append(message)
         if changed:
-            parsed["messages"] = kept_messages
+            new_messages = kept_messages
 
     # The system prompt is rejected the same way, and is rebuilt every turn by
     # ECO and primitive speech, so it can pick one up too.
+    new_system = None
     system = parsed.get("system")
     if isinstance(system, list):
         kept_system = [b for b in system if keep(b)]
         if len(kept_system) != len(system):
             changed = True
-            parsed["system"] = kept_system
+            new_system = kept_system
 
     if not changed:
         return body
+    updated = dict(parsed)
+    if new_messages is not None:
+        updated["messages"] = new_messages
+    if new_system is not None:
+        updated["system"] = new_system
     try:
-        return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        encoded = json.dumps(updated, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     except (ValueError, TypeError):
         return body
+    if parsed_out is not None:
+        parsed_out[:] = [updated]
+    return encoded
 
 
 def _codex_5h_percent(headers: dict) -> Optional[float]:
@@ -1150,7 +1172,9 @@ class Gateway:
 
     def handle(self, method: str, path: str, headers: dict, body: bytes,
                forced_profile_id: Optional[str] = None,
-               distribute: bool = False) -> GatewayResult:
+               distribute: bool = False,
+               parsed_request: Optional[dict] = None,
+               _parsed_attempted: bool = False) -> GatewayResult:
         """forced_profile_id (see session_tokens.py) pins this ONE request
         to exactly that Profile — set by a `claude-unlimited code --profile`
         terminal session, and scoped to it alone: unlike force_active()
@@ -1174,17 +1198,44 @@ class Gateway:
         app_pinned = self._app_pinned(headers)
         pool_now = load_pool()
         branch_modes = app_pinned or self._branch_modes_apply(pool_now, distribute, is_subagent)
-        # ONE parse of the body per request, and only for branch
-        # identification: routing no longer looks at the requested model (a
-        # spent Fable week moves the whole session, whatever the model), so a
-        # pool with no per-branch mode parses nothing.
-        parsed_request = _parsed_request(body) if branch_modes else None
+        # ONE parse of the body per request, shared across branch detection,
+        # capacity guard, ECO/speech/empty-block checks, model inspection, and
+        # upstream request building (or Codex translation).
+        # _parsed_request() is called ONLY for branch/guard routing (which
+        # tests instrument directly); downstream transforms lazily parse via
+        # _decode_body_once() at most once when no routing parse ran.
+        parsed_ready = (parsed_request is not None) or _parsed_attempted
+
+        def _ensure_routing_parsed() -> Optional[dict]:
+            nonlocal parsed_request, parsed_ready
+            if not parsed_ready:
+                parsed_request = _parsed_request(body)
+                parsed_ready = True
+            return parsed_request
+
+        def _ensure_pipeline_parsed() -> Optional[dict]:
+            nonlocal parsed_request, parsed_ready
+            if not parsed_ready:
+                if body:
+                    try:
+                        obj = json.loads(body)
+                        parsed_request = obj if isinstance(obj, dict) else None
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        parsed_request = None
+                parsed_ready = True
+            return parsed_request
+
+        if branch_modes:
+            _ensure_routing_parsed()
         branch = project_attribution.branch_key(headers, body, parsed_request) if branch_modes else None
         # The capacity guard (docs/adr/0009), once per request and only for a
         # real turn: the same bytes go out on every rotation attempt, and the
         # estimate is computed on the pre-ECO body, which is the larger one
         # (conservative). Almost always None — see _request_guard.
         is_turn = method == "POST" and path.rstrip("/").endswith("/v1/messages")
+        if is_turn and len(body) >= gpt_windows.CERTAINLY_FITS_BYTES and any(
+                p.kind == "codex" and p.enabled for p in pool_now.profiles):
+            _ensure_routing_parsed()
         guard = _request_guard(body, parsed_request, pool_now) if is_turn else None
         fit = guard.fit if guard is not None else None
         if guard is not None:
@@ -1218,6 +1269,7 @@ class Gateway:
         # then sends the same compacted bytes. Default tier is "off", in which
         # case this is a no-op returning the original object.
         eco_body: Optional[bytes] = None
+        eco_parsed: Optional[dict] = None
         eco_stats = eco.CompactionStats()
 
         for _ in range(MAX_ROTATION_ATTEMPTS):
@@ -1422,19 +1474,35 @@ class Gateway:
             # would report savings that depend on which account happened to
             # serve you.
             if eco_body is None:
-                eco_body, eco_stats = _eco_compact(body, getattr(pool.settings, "eco_tier", "off"))
+                is_messages = path.rstrip("/").endswith("/v1/messages")
+                eco_tier = getattr(pool.settings, "eco_tier", "off")
+                speech_level = getattr(pool.settings, "speech_level", "off")
+                if body and (is_messages or eco_tier != "off"):
+                    _ensure_pipeline_parsed()
+                eco_parsed = parsed_request
+                updated_holder: list = []
+                eco_body, eco_stats = _eco_compact(body, eco_tier, parsed=eco_parsed,
+                                                   parsed_out=updated_holder)
+                if updated_holder:
+                    eco_parsed = updated_holder.pop()
                 # Same place and same reason: every account kind gets it.
-                if path.rstrip("/").endswith("/v1/messages"):
-                    eco_body, eco_stats = _speech_apply(eco_body, eco_stats,
-                                                        getattr(pool.settings, "speech_level", "off"))
+                if is_messages:
+                    eco_body, eco_stats = _speech_apply(eco_body, eco_stats, speech_level,
+                                                        parsed=eco_parsed,
+                                                        parsed_out=updated_holder)
+                    if updated_holder:
+                        eco_parsed = updated_holder.pop()
                     # Last, so nothing above can reintroduce one.
-                    eco_body = _drop_empty_text_blocks(eco_body)
+                    eco_body = _drop_empty_text_blocks(eco_body, parsed=eco_parsed,
+                                                       parsed_out=updated_holder)
+                    if updated_holder:
+                        eco_parsed = updated_holder.pop()
 
             if profile.kind == "codex":
                 result = self._handle_codex(profile, credential, method, path, headers, eco_body, now,
                                              forced_profile_id, previous_profile_id, pool,
                                              branch_routed=branch_routed, eco_stats=eco_stats,
-                                             reason=decision.reason)
+                                             reason=decision.reason, parsed_request=eco_parsed)
                 if result is not None:
                     return result
                 continue  # this attempt failed in a rotate-away way — try the next eligible Profile
@@ -1449,18 +1517,28 @@ class Gateway:
             # This endpoint already refused the requested model once: send the
             # Profile's default straight away rather than paying the same 404
             # and retry on every request.
-            forced = _force_model_body(profile, eco_body)
+            if body and not parsed_ready:
+                _ensure_pipeline_parsed()
+                if eco_parsed is None and eco_body is body:
+                    eco_parsed = parsed_request
+            attempt_body = eco_body
+            attempt_parsed = eco_parsed
+            forced = _force_model_body(profile, attempt_body, parsed=attempt_parsed)
             if forced is not None:
-                eco_body = forced
-            known_bad = self._default_model_body(profile, eco_body)
+                attempt_body = forced
+                if attempt_parsed is not None:
+                    attempt_parsed = {**attempt_parsed, "model": profile.force_model}
+            known_bad = self._default_model_body(profile, attempt_body, parsed=attempt_parsed)
             if known_bad is not None:
-                eco_body = known_bad
-            requested_model = request_model(eco_body)
+                attempt_body = known_bad
+                if attempt_parsed is not None:
+                    attempt_parsed = {**attempt_parsed, "model": profile.default_model}
+            requested_model = request_model(attempt_body, parsed=attempt_parsed)
             trace.start_account(profile.id, profile.name, requested_model)
             claude_effort = openai_models.claude_effort_for(requested_model, pool.settings.model_parity)
             try:
-                upstream_req = build_upstream_request(profile, credential, method, path, headers, eco_body,
-                                                      claude_effort=claude_effort)
+                upstream_req = build_upstream_request(profile, credential, method, path, headers, attempt_body,
+                                                      claude_effort=claude_effort, parsed=attempt_parsed)
             except ValueError as err:
                 # A structurally invalid inbound request (e.g. over the body
                 # size cap) — no Profile can serve this; retrying the next
@@ -1470,7 +1548,7 @@ class Gateway:
                 # class and size only, never the error's text or the body.
                 activity.record("error", f"{profile.name} — request rejected before sending",
                                  meta=trace.meta(action="final_rejection", reason="bad_request",
-                                                 error=type(err).__name__, body_bytes=len(eco_body or body)))
+                                                 error=type(err).__name__, body_bytes=len(attempt_body or body)))
                 return GatewayResult(status=400, headers={}, body_chunks=None, profile_id=None,
                                       error="bad_request")
 
@@ -1586,10 +1664,10 @@ class Gateway:
                                      meta="network error, rotating to next eligible profile")
                     continue
                 if _is_model_refusal(observation.status_code, error_body):
-                    self._remember_rejected_model(profile, request_model(eco_body))
+                    self._remember_rejected_model(profile, request_model(attempt_body, parsed=attempt_parsed))
                     retried = self._maybe_retry_with_default_model(
-                        profile, credential, method, path, headers, eco_body, now,
-                        parity=pool.settings.model_parity)
+                        profile, credential, method, path, headers, attempt_body, now,
+                        parity=pool.settings.model_parity, parsed=attempt_parsed)
                     if retried is not None:
                         resp.connection.close()  # the first attempt's response is being discarded
                         resp, observation = retried
@@ -1745,9 +1823,10 @@ class Gateway:
             except Exception:
                 project_id = None  # best-effort attribution — must never affect a real request
 
+            sent_bytes = len(attempt_body or body)
             body_chunks = self._wrap_with_usage_capture(resp.body_chunks, resp.headers, profile.id, project_id,
                                                          eco_stats=eco_stats,
-                                                         sent_bytes=len(eco_body or body))
+                                                         sent_bytes=sent_bytes)
             body_chunks = self._wrap_with_in_flight_clear(body_chunks, profile.id)
             return GatewayResult(status=resp.status, headers=resp.headers, body_chunks=body_chunks,
                                   profile_id=profile.id)
@@ -1893,7 +1972,8 @@ class Gateway:
                        previous_profile_id: Optional[str], pool: Pool,
                        branch_routed: bool = False,
                        eco_stats: Optional["eco.CompactionStats"] = None,
-                       reason: str = "") -> Optional["GatewayResult"]:
+                       reason: str = "",
+                       parsed_request: Optional[dict] = None) -> Optional["GatewayResult"]:
         """The codex-kind analogue of handle()'s main oauth/api body — kept
         as a separate method rather than inlined in the same branch,
         because openai_bridge.run() owns its own HTTP call and response
@@ -1917,14 +1997,26 @@ class Gateway:
             self._in_flight_since.setdefault(profile.id, time.monotonic())
 
         try:
-            branch = project_attribution.branch_key(headers, body)
-            result = openai_bridge.run(profile, credential, body,
-                                        parity=pool.settings.model_parity,
-                                        context=openai_bridge.ConversationContext(
-                                            claude_session_id=branch[0] if branch else None,
-                                            agent_id=(branch[1] if branch and branch[1] != project_attribution.MAIN_BRANCH
-                                                      else None),
-                                            parent_agent_id=project_attribution.parent_agent_id_from_headers(headers)))
+            branch = (project_attribution.branch_key(headers, body, parsed_request)
+                      if parsed_request is not None
+                      else project_attribution.branch_key(headers, body))
+            ctx = openai_bridge.ConversationContext(
+                claude_session_id=branch[0] if branch else None,
+                agent_id=(branch[1] if branch and branch[1] != project_attribution.MAIN_BRANCH
+                          else None),
+                parent_agent_id=project_attribution.parent_agent_id_from_headers(headers))
+            if openai_bridge.run is _REAL_OPENAI_BRIDGE_RUN:
+                result = openai_bridge.run(profile, credential, body,
+                                           parity=pool.settings.model_parity,
+                                           context=ctx,
+                                           parsed_body=parsed_request)
+            else:
+                result = openai_bridge.run(profile, credential, body,
+                                           parity=pool.settings.model_parity,
+                                           context=openai_bridge.ConversationContext(
+                                               claude_session_id=ctx.claude_session_id,
+                                               agent_id=ctx.agent_id,
+                                               parent_agent_id=ctx.parent_agent_id))
         except openai_bridge.OpenAIBridgeError as exc:
             with self._lock:  # same atomicity reasoning as the Anthropic path
                 self._mark_profile_idle(profile.id)
@@ -2030,7 +2122,7 @@ class Gateway:
         # One parse of the inbound body, shared by both readers below: what the
         # client asked for (recorded beside the OpenAI model that actually ran)
         # and whether it wants SSE back.
-        parsed_body = _parsed_request(body)
+        parsed_body = parsed_request if parsed_request is not None else _parsed_request(body)
         body_chunks = self._wrap_with_usage_capture(result.body_chunks, client_headers, profile.id, project_id,
                                                      requested_model=_requested_model(parsed_body),
                                                      eco_stats=eco_stats, sent_bytes=len(body),
@@ -2357,24 +2449,26 @@ class Gateway:
             if len(known) < self._MAX_REJECTED_MODELS:
                 known.add(model)
 
-    def _default_model_body(self, profile: Profile, body: bytes) -> Optional[bytes]:
+    def _default_model_body(self, profile: Profile, body: bytes, *,
+                            parsed: Optional[dict] = None) -> Optional[bytes]:
         """The body rewritten to the Profile's default_model, when this
         endpoint has already refused the model the client asked for. None
         when there is nothing known to act on — a multi-model gateway keeps
         serving whatever it is asked for."""
         if profile.kind != "api" or not profile.default_model:
             return None
-        requested = request_model(body)
+        requested = request_model(body, parsed=parsed)
         if requested is None or requested == profile.default_model:
             return None
         with self._lock:
             known = self._models_rejected_by.get(self._rejection_key(profile))
         if not known or requested not in known:
             return None
-        return rewrite_model(body, profile.default_model)
+        return rewrite_model(body, profile.default_model, parsed=parsed)
 
     def _maybe_retry_with_default_model(self, profile: Profile, credential: str, method: str, path: str,
-                                          headers: dict, body: bytes, now: datetime, *, parity=None):
+                                          headers: dict, body: bytes, now: datetime, *, parity=None,
+                                          parsed: Optional[dict] = None):
         """Retries ONCE against profile.default_model instead of whatever
         model the client actually asked for — called only when the first
         attempt already failed with a status in _MODEL_FALLBACK_STATUS_CODES
@@ -2391,10 +2485,12 @@ class Gateway:
         error during the retry itself, also returns None (caller keeps the
         original failed response/observation — a second network failure is
         not this method's problem to solve)."""
-        requested_model = request_model(body)
+        requested_model = request_model(body, parsed=parsed)
         if requested_model is None or requested_model == profile.default_model:
             return None
-        retry_body = rewrite_model(body, profile.default_model)
+        retry_body = rewrite_model(body, profile.default_model, parsed=parsed)
+        retry_parsed = ({**parsed, "model": profile.default_model}
+                        if isinstance(parsed, dict) and "model" in parsed else None)
         # Effort must match the model we're NOW sending (default_model), not the
         # one that failed — carrying the original's effort could push a value
         # default_model rejects (e.g. onto a Haiku-class default). Rebuilt from
@@ -2402,7 +2498,7 @@ class Gateway:
         retry_effort = openai_models.claude_effort_for(profile.default_model, parity)
         try:
             retry_req = build_upstream_request(profile, credential, method, path, headers, retry_body,
-                                               claude_effort=retry_effort)
+                                               claude_effort=retry_effort, parsed=retry_parsed)
         except ValueError:
             return None
         try:

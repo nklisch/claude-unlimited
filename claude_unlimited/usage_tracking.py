@@ -36,6 +36,7 @@ import json
 from typing import Iterator, Optional
 
 _JSON_BODY_CAP_BYTES = 5_000_000  # give up buffering non-streaming bodies larger than this
+_SSE_BUFFER_CAP_BYTES = 1_048_576  # cap any single undelimited SSE frame so malformed streams stay bounded
 
 
 class UsageCapture:
@@ -43,33 +44,63 @@ class UsageCapture:
         self.model: Optional[str] = None
         self.usage: Optional[dict] = None
         self._sse_buffer = b""
+        self._sse_skipping_oversized = False
         self._json_buffer = b""
         self._json_buffer_capped = False
 
     def wrap(self, chunks: Iterator[bytes], content_type: Optional[str]) -> Iterator[bytes]:
         is_sse = "text/event-stream" in (content_type or "")
-        for chunk in chunks:
-            try:
-                if is_sse:
-                    self._feed_sse(chunk)
-                else:
-                    self._feed_json(chunk)
-            except Exception:
-                pass  # capture must never affect forwarding
-            yield chunk
-        if not is_sse:
-            try:
-                self._finalize_json()
-            except Exception:
-                pass
+        try:
+            for chunk in chunks:
+                try:
+                    if is_sse:
+                        self._feed_sse(chunk)
+                    else:
+                        self._feed_json(chunk)
+                except Exception:
+                    pass  # capture must never affect forwarding
+                yield chunk
+            if not is_sse:
+                try:
+                    self._finalize_json()
+                except Exception:
+                    pass
+        finally:
+            self._sse_buffer = b""
+            self._json_buffer = b""
 
     # ---- SSE (streaming) ----
 
     def _feed_sse(self, chunk: bytes) -> None:
-        self._sse_buffer += chunk
+        # Normalize CRLF line endings so \r\n\r\n splits cleanly even when a
+        # proxy rewrites endings or a CRLF pair straddles a chunk boundary.
+        if b"\r" in chunk or self._sse_buffer.endswith(b"\r"):
+            combined = self._sse_buffer + chunk
+            combined = combined.replace(b"\r\n", b"\n")
+        else:
+            combined = self._sse_buffer + chunk
+
+        if self._sse_skipping_oversized:
+            sep = combined.find(b"\n\n")
+            if sep == -1:
+                # Keep only the last 2 bytes in case a \n\n or \r\n\r\n boundary
+                # is split across the next chunk.
+                self._sse_buffer = combined[-2:]
+                return
+            combined = combined[sep + 2:]
+            self._sse_skipping_oversized = False
+
+        self._sse_buffer = combined
         while b"\n\n" in self._sse_buffer:
             event_block, self._sse_buffer = self._sse_buffer.split(b"\n\n", 1)
-            self._parse_sse_event(event_block)
+            try:
+                self._parse_sse_event(event_block)
+            except Exception:
+                pass  # a malformed frame must not prevent draining later frames
+
+        if len(self._sse_buffer) > _SSE_BUFFER_CAP_BYTES:
+            self._sse_buffer = self._sse_buffer[-2:]
+            self._sse_skipping_oversized = True
 
     def _parse_sse_event(self, block: bytes) -> None:
         data_lines = [line[len(b"data:"):].strip() for line in block.split(b"\n") if line.startswith(b"data:")]

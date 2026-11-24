@@ -60,6 +60,10 @@ _open_lock = threading.RLock()
 # Held around every statement, because the one connection is shared. Reentrant:
 # import_legacy_logs() calls query() and execute() while already inside it.
 _use_lock = threading.RLock()
+# Monotonic counter bumped on every write or connection reset so read-heavy
+# aggregate caches (usage_history) invalidate automatically without missing
+# raw SQL writes or test APP_DIR swaps.
+_write_generation = 0
 # Degraded state is per database FILE, not per process. A poisoned file in one
 # APP_DIR must not disable a perfectly good store in another (the test suite
 # swaps APP_DIR constantly, and a global flag made one bad file disable the
@@ -71,6 +75,14 @@ _degraded_lock = threading.Lock()
 def path() -> Path:
     """Resolved at call time: see the module docstring on `config.APP_DIR`."""
     return config.APP_DIR / DB_BASENAME
+
+
+def write_generation() -> tuple[Path, int]:
+    """Current (db_path, write_generation) cache key for callers caching SQL
+    aggregates. Changes on every execute() write, connection reset, or APP_DIR
+    swap."""
+    with _use_lock:
+        return (path(), _write_generation)
 
 
 def available() -> bool:
@@ -211,6 +223,9 @@ def connect() -> Optional[sqlite3.Connection]:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+            # Cap SQLite's in-memory page cache at 2 MiB so large scans never
+            # balloon process RSS.
+            conn.execute("PRAGMA cache_size = -2000")
             _migrate(conn)
         except (sqlite3.Error, OSError) as exc:
             _degrade(target, exc)
@@ -237,13 +252,16 @@ def execute(sql: str, params: Sequence[Any] = ()) -> Optional[int]:
     """One write, committed. Returns the new rowid, or None when the store is
     unusable — a lost row must never surface as an exception in the request
     path (see the module docstring)."""
+    global _write_generation
     with _use_lock:
         conn = connect()
         if conn is None:
             return None
         try:
             with conn:
-                return conn.execute(sql, params).lastrowid
+                rowid = conn.execute(sql, params).lastrowid
+            _write_generation += 1
+            return rowid
         except (sqlite3.Error, OSError):
             # One statement failing is not evidence the store is unusable — a
             # lost row is dropped quietly, exactly like an unwritable activity
@@ -269,11 +287,13 @@ def close_this_thread() -> None:
     Named for the per-thread handles this module used to keep — kept as the
     name every caller already uses, and still exactly "drop the handle".
     """
-    global _entry
+    global _entry, _write_generation
     with _open_lock:
         if _entry is not None:
             _close_entry(_entry[1])
             _entry = None
+    with _use_lock:
+        _write_generation += 1
     _clear_degraded()
 
 

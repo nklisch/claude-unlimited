@@ -33,6 +33,7 @@ import time
 
 if platform.system() != "Windows":
     import resource  # POSIX-only stdlib module, absent on Windows
+from collections import deque
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -168,6 +169,89 @@ class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
         ("PagefileUsage", ctypes.c_size_t),
         ("PeakPagefileUsage", ctypes.c_size_t),
     ]
+
+
+_LIBC_LOCK = threading.Lock()
+_LIBC = None
+_LIBC_LOADED = False
+_ALLOCATOR_CONFIGURED = False
+_LAST_TRIM_AT = 0.0
+_TRIM_LOCK = threading.Lock()
+
+# glibc mallopt(3) constants (Linux only; ignored elsewhere).
+_M_TRIM_THRESHOLD = -1
+_M_MMAP_THRESHOLD = -3
+_M_ARENA_MAX = -8
+_LARGE_REQUEST_TRIM_BYTES = 256 * 1024
+
+
+def _load_glibc():
+    """Best-effort handle to Linux glibc for mallopt / malloc_trim. Returns
+    None on non-Linux platforms or non-glibc libcs (musl)."""
+    global _LIBC, _LIBC_LOADED
+    if _LIBC_LOADED:
+        return _LIBC
+    with _LIBC_LOCK:
+        if _LIBC_LOADED:
+            return _LIBC
+        if platform.system() == "Linux":
+            try:
+                libc = ctypes.CDLL("libc.so.6")
+                if hasattr(libc, "mallopt") and hasattr(libc, "malloc_trim"):
+                    libc.mallopt.argtypes = [ctypes.c_int, ctypes.c_int]
+                    libc.mallopt.restype = ctypes.c_int
+                    libc.malloc_trim.argtypes = [ctypes.c_size_t]
+                    libc.malloc_trim.restype = ctypes.c_int
+                    _LIBC = libc
+            except OSError:
+                _LIBC = None
+        _LIBC_LOADED = True
+        return _LIBC
+
+
+def _configure_allocator() -> bool:
+    """Prevent glibc ptmalloc2 from growing multi-GB fragmented thread arenas
+    under concurrent multi-MB /v1/messages JSON traffic.
+
+    By default glibc raises M_MMAP_THRESHOLD up to 32 MiB on the first large
+    free and creates up to 8*NCPU (e.g. 128) 64 MiB per-thread arenas, leaving
+    freed multi-MB JSON buffers stranded in RSS/swap for days. Fixing the
+    thresholds at 128 KiB keeps large transient buffers on mmap/munmap (returned
+    to the OS immediately on free) and caps arena count at 2. Harmless no-op
+    off Linux/glibc."""
+    global _ALLOCATOR_CONFIGURED
+    if _ALLOCATOR_CONFIGURED:
+        return _LIBC is not None
+    libc = _load_glibc()
+    _ALLOCATOR_CONFIGURED = True
+    if libc is None:
+        return False
+    try:
+        libc.mallopt(_M_MMAP_THRESHOLD, 128 * 1024)
+        libc.mallopt(_M_TRIM_THRESHOLD, 128 * 1024)
+        libc.mallopt(_M_ARENA_MAX, 2)
+        return True
+    except Exception:  # noqa: BLE001 - allocator tuning is best-effort
+        return False
+
+
+def _trim_allocator(min_interval: float = 0.0) -> bool:
+    """Ask glibc to return free heap pages to the OS, rate-limited so
+    concurrent request completions never contend on arena locks."""
+    global _LAST_TRIM_AT
+    libc = _load_glibc()
+    if libc is None:
+        return False
+    now = time.monotonic()
+    with _TRIM_LOCK:
+        if min_interval > 0.0 and now - _LAST_TRIM_AT < min_interval:
+            return False
+        _LAST_TRIM_AT = now
+    try:
+        libc.malloc_trim(0)
+        return True
+    except Exception:  # noqa: BLE001 - best-effort memory trim
+        return False
 
 
 def _memory_mb() -> float:
@@ -440,14 +524,31 @@ _FORCED_PROFILE_ERROR_MESSAGES = {
 }
 
 
-def _wants_event_stream(method: str, path: str, body: bytes) -> bool:
+def _is_messages_post(method: str, path: str) -> bool:
+    return method == "POST" and path.split("?", 1)[0].rstrip("/").endswith("/v1/messages")
+
+
+def _parse_json_object(body: bytes) -> Optional[dict]:
+    if not body:
+        return None
+    try:
+        parsed = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _wants_event_stream(method: str, path: str, body: bytes, *, parsed: Optional[dict] = None) -> bool:
     """A /v1/messages call that asked for SSE — the only kind a keep-alive
     can be written into. Parsed, not pattern-matched: '"stream": true' can
     just as well be text inside a message."""
-    if method != "POST" or not path.split("?", 1)[0].rstrip("/").endswith("/v1/messages") or not body:
+    if not _is_messages_post(method, path) or not body:
         return False
+    if parsed is not None:
+        return parsed.get("stream") is True
     try:
-        return json.loads(body).get("stream") is True
+        obj = json.loads(body)
+        return isinstance(obj, dict) and obj.get("stream") is True
     except (ValueError, AttributeError):
         return False
 
@@ -1420,15 +1521,41 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length > 0 else b""
         inbound_headers = {k: v for k, v in self.headers.items()}
 
-        def serve():
-            return _gateway.handle(method, path, inbound_headers, body,
-                                   forced_profile_id=grant.forced_profile_id,
-                                   distribute=grant.distribute)
+        parsed_body: Optional[dict] = None
+        parsed_attempted = False
+        if _is_messages_post(method, path) and body:
+            parsed_body = _parse_json_object(body)
+            parsed_attempted = True
+        wants_stream = _wants_event_stream(method, path, body, parsed=parsed_body) if (
+            parsed_body is not None or not parsed_attempted) else False
 
-        if _wants_event_stream(method, path, body):
-            self._serve_with_keepalive(serve)
-            return
-        self._write_proxy_result(serve())
+        # Hold the multi-MB request body and its parsed dict in a single-use
+        # list and drop local references before streaming starts, so neither
+        # stays pinned across a long-running SSE response.
+        req_holder: list = [body, parsed_body]
+        body = b""
+        parsed_body = None
+
+        def serve():
+            try:
+                req_body, req_parsed = req_holder[0], req_holder[1]
+            finally:
+                req_holder.clear()
+            return _gateway.handle(method, path, inbound_headers, req_body,
+                                   forced_profile_id=grant.forced_profile_id,
+                                   distribute=grant.distribute,
+                                   parsed_request=req_parsed,
+                                   _parsed_attempted=parsed_attempted)
+
+        try:
+            if wants_stream:
+                self._serve_with_keepalive(serve)
+                return
+            self._write_proxy_result(serve())
+        finally:
+            req_holder.clear()
+            if length >= _LARGE_REQUEST_TRIM_BYTES:
+                _trim_allocator(min_interval=5.0)
 
     def _write_proxy_result(self, result) -> None:
         """The ordinary response: whatever the gateway decided, as-is."""
@@ -1478,11 +1605,16 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             finally:
                 done.set()
 
-        threading.Thread(target=run, daemon=True, name="proxy-keepalive").start()
+        pool = getattr(self.server, "_keepalive_pool", None)
+        if pool is not None:
+            pool.submit(run)
+        else:
+            threading.Thread(target=run, daemon=True, name="proxy-keepalive").start()
         if done.wait(_KEEPALIVE_AFTER_SECONDS):
             if "error" in box:
-                raise box["error"]
-            self._write_proxy_result(box["result"])
+                raise box.pop("error")
+            result = box.pop("result")
+            self._write_proxy_result(result)
             return
 
         try:
@@ -1500,13 +1632,13 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             # an unread body must still be closed, or its in-flight slot and
             # connection are never freed.
             done.wait()
-            _discard_result(box.get("result"))
+            _discard_result(box.pop("result", None))
             return
 
         if "error" in box:
             self._write_sse_error("api_error", "[claude-unlimited] The request failed inside the proxy.")
-            raise box["error"]
-        result = box["result"]
+            raise box.pop("error")
+        result = box.pop("result")
         try:
             if result.error is not None:
                 _status, payload = _proxy_error_payload(result)
@@ -1591,7 +1723,93 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
-class _WindowsExclusiveHTTPServer(ThreadingHTTPServer):
+class _ReusableThreadPool:
+    """Bounded-idle daemon thread pool that reuses OS threads across HTTP
+    requests and keep-alive workers without imposing a hard concurrency ceiling
+    that could deadlock concurrent streaming requests against Dashboard polls.
+
+    Each idle worker waits up to `idle_timeout` seconds for the next task; when
+    more than `max_idle` workers are already idle, extra burst workers exit
+    once their task finishes. Reusing threads avoids glibc per-thread arena and
+    tcache churn across tens of thousands of connections."""
+
+    def __init__(self, *, name_prefix: str = "http-worker", max_idle: int = 8,
+                 idle_timeout: float = 30.0) -> None:
+        self._name_prefix = name_prefix
+        self._max_idle = max_idle
+        self._idle_timeout = idle_timeout
+        self._cond = threading.Condition()
+        self._tasks: deque = deque()
+        self._idle = 0
+        self._closed = False
+        self._seq = 0
+
+    def submit(self, fn, *args) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            if self._idle > len(self._tasks):
+                self._tasks.append((fn, args))
+                self._cond.notify()
+                return
+            self._seq += 1
+            name = f"{self._name_prefix}-{self._seq}"
+        threading.Thread(target=self._worker, args=(fn, args), daemon=True, name=name).start()
+
+    def _worker(self, fn, args) -> None:
+        while True:
+            try:
+                fn(*args)
+            except BaseException:  # noqa: BLE001 - isolate task failure like Thread.run
+                pass
+            fn = None
+            args = None
+            with self._cond:
+                if self._tasks:
+                    fn, args = self._tasks.popleft()
+                    continue
+                if self._closed or self._idle >= self._max_idle:
+                    return
+                self._idle += 1
+                deadline = time.monotonic() + self._idle_timeout
+                try:
+                    while not self._tasks and not self._closed:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return
+                        self._cond.wait(remaining)
+                    if not self._tasks:
+                        return
+                    fn, args = self._tasks.popleft()
+                finally:
+                    self._idle -= 1
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
+class _PooledThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that reuses daemon worker threads across connections
+    and keep-alive upstream tasks instead of creating fresh OS threads for
+    every request."""
+
+    def __init__(self, *args, **kwargs):
+        self._request_pool = _ReusableThreadPool(name_prefix="http-worker")
+        self._keepalive_pool = _ReusableThreadPool(name_prefix="proxy-keepalive")
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        self._request_pool.submit(self.process_request_thread, request, client_address)
+
+    def server_close(self):
+        self._request_pool.close()
+        self._keepalive_pool.close()
+        super().server_close()
+
+
+class _WindowsExclusiveHTTPServer(_PooledThreadingHTTPServer):
     """Windows-only: bind with SO_EXCLUSIVEADDRUSE so no other process can bind
     our port alongside us. Never instantiated off Windows (the socket option
     does not exist there); referencing the class is harmless."""
@@ -1611,6 +1829,7 @@ def make_server(host: str = LOOPBACK_HOST, port: int = DEFAULT_PORT) -> Threadin
             f"Refusing to bind to {host!r} — this daemon must only ever bind to a "
             "loopback address."
         )
+    _configure_allocator()
     # Rebuild the module-level Gateway on every call rather than only at
     # import time. A daemon process calls make_server() once, so this
     # changes nothing in production, but the test suite calls it many times
@@ -1629,7 +1848,7 @@ def make_server(host: str = LOOPBACK_HOST, port: int = DEFAULT_PORT) -> Threadin
         _WindowsExclusiveHTTPServer.allow_reuse_address = False
         server = _WindowsExclusiveHTTPServer((host, port), _DashboardHandler)
     else:
-        server = ThreadingHTTPServer((host, port), _DashboardHandler)
+        server = _PooledThreadingHTTPServer((host, port), _DashboardHandler)
     _assert_bound_to_loopback(server)
     # Remember the actually-bound port (port 0 resolves to a real one) so the
     # background update loops can restart onto the SAME port — they have no
@@ -2068,9 +2287,11 @@ def _oauth_refresh_loop() -> None:
             _gateway.runtime_snapshot()
         except Exception:
             pass
+        _trim_allocator(min_interval=30.0)
 
 
 def run_foreground(host: str = LOOPBACK_HOST, port: int = DEFAULT_PORT) -> None:
+    _configure_allocator()
     server = make_server(host, port)
     # Offline load (cache, else vendored snapshot) — synchronous but reads
     # one small local file, so startup never waits on the network. No fetch

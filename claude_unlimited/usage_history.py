@@ -30,6 +30,71 @@ MAX_EVENTS = 20_000
 
 _lock = threading.Lock()
 
+# In-memory caches for hot aggregate queries (/api/profiles polls every second,
+# and routing checks token_threshold on every request). Keyed by
+# db.write_generation() = (db_path, write_gen) so test APP_DIR swaps and direct
+# SQL writes invalidate automatically, while record() updates warm caches
+# incrementally to avoid rescanning a multi-hundred-MB usage_event table.
+_cache_lock = threading.Lock()
+_profile_totals_cache: Optional[tuple] = None   # (gen_key, {pid: {"tokens": int, "cost": float, "priced": int}})
+_project_totals_cache: Optional[tuple] = None   # (gen_key, {proj: {"tokens": int, "cost": float, "priced": int}})
+_latest_profile_cache: Optional[tuple] = None   # (gen_key, {pid: {"at", "model", "requested_model", "project_id"}})
+
+
+def _clear_aggregate_caches() -> None:
+    global _profile_totals_cache, _project_totals_cache, _latest_profile_cache
+    with _cache_lock:
+        _profile_totals_cache = None
+        _project_totals_cache = None
+        _latest_profile_cache = None
+
+
+def _update_caches_for_record(event: "UsageEvent", pre_gen: tuple, post_gen: tuple) -> None:
+    global _profile_totals_cache, _project_totals_cache, _latest_profile_cache
+    with _cache_lock:
+        if _profile_totals_cache is not None and _profile_totals_cache[0] == pre_gen:
+            data = _profile_totals_cache[1]
+            entry = data.get(event.profile_id)
+            if entry is None:
+                entry = {"tokens": 0, "cost": 0.0, "priced": 0}
+                data[event.profile_id] = entry
+            entry["tokens"] += event.input_tokens + event.output_tokens
+            if event.cost_usd is not None:
+                entry["cost"] += event.cost_usd
+                entry["priced"] += 1
+            _profile_totals_cache = (post_gen, data)
+        else:
+            _profile_totals_cache = None
+
+        if _project_totals_cache is not None and _project_totals_cache[0] == pre_gen:
+            data = _project_totals_cache[1]
+            if event.project_id:
+                entry = data.get(event.project_id)
+                if entry is None:
+                    entry = {"tokens": 0, "cost": 0.0, "priced": 0}
+                    data[event.project_id] = entry
+                entry["tokens"] += event.input_tokens + event.output_tokens
+                if event.cost_usd is not None:
+                    entry["cost"] += event.cost_usd
+                    entry["priced"] += 1
+            _project_totals_cache = (post_gen, data)
+        else:
+            _project_totals_cache = None
+
+        if _latest_profile_cache is not None and _latest_profile_cache[0] == pre_gen:
+            data = _latest_profile_cache[1]
+            current = data.get(event.profile_id)
+            if current is None or _local(event.timestamp) >= _local(current["at"]):
+                data[event.profile_id] = {
+                    "at": event.timestamp,
+                    "model": event.model,
+                    "requested_model": event.requested_model,
+                    "project_id": event.project_id,
+                }
+            _latest_profile_cache = (post_gen, data)
+        else:
+            _latest_profile_cache = None
+
 
 @dataclass(frozen=True)
 class UsageEvent:
@@ -128,7 +193,8 @@ def record(profile_id: str, project_id: Optional[str], model: Optional[str], usa
     )
     # Best-effort, exactly as the JSONL write was: a lost usage row must never
     # surface as an exception in the request path (db.execute swallows).
-    db.execute(
+    pre_gen = db.write_generation()
+    inserted = db.execute(
         """INSERT INTO usage_event (ts, profile_id, project_id, model, input_tokens, output_tokens,
                                     cache_creation_input_tokens, cache_read_input_tokens, cost_usd,
                                     requested_model, eco_bytes_saved, eco_tokens_saved, eco_mode,
@@ -139,6 +205,12 @@ def record(profile_id: str, project_id: Optional[str], model: Optional[str], usa
          event.cache_read_input_tokens, event.cost_usd, event.requested_model,
          event.eco_bytes_saved, event.eco_tokens_saved, event.eco_mode, event.speech_mode,
          event.reasoning_tokens, event.quota_5h_percent))
+    if inserted is not None:
+        post_gen = db.write_generation()
+        if post_gen == (pre_gen[0], pre_gen[1] + 1):
+            _update_caches_for_record(event, pre_gen, post_gen)
+        else:
+            _clear_aggregate_caches()
     return event
 
 
@@ -166,6 +238,7 @@ def list_events() -> list[UsageEvent]:
 
 def reset() -> None:
     db.execute("DELETE FROM usage_event")
+    _clear_aggregate_caches()
 
 
 # ---- store-backed aggregates (for paths that run once a second) -----------
@@ -178,13 +251,29 @@ def reset() -> None:
 # aggregation is SQL's job; the pure helpers above stay for callers that
 # genuinely need the events themselves.
 
+def _format_totals(raw: dict[str, dict]) -> dict[str, dict]:
+    return {
+        key: {
+            "tokens": entry["tokens"],
+            "cost_usd": round(entry["cost"], 4) if entry["priced"] else None,
+        }
+        for key, entry in raw.items()
+    }
+
+
 def totals_by_profile() -> dict[str, dict]:
     """usage_by_profile() computed in SQL. Same shape, same rules: tokens
     always counted, cost None unless at least one priced event exists."""
-    return {
+    global _profile_totals_cache
+    gen = db.write_generation()
+    with _cache_lock:
+        if _profile_totals_cache is not None and _profile_totals_cache[0] == gen:
+            return _format_totals(_profile_totals_cache[1])
+    raw = {
         r["profile_id"]: {
             "tokens": int(r["tokens"] or 0),
-            "cost_usd": round(r["cost"], 4) if r["priced"] else None,
+            "cost": float(r["cost"] or 0.0),
+            "priced": int(r["priced"] or 0),
         }
         for r in db.query(
             """SELECT profile_id,
@@ -193,15 +282,25 @@ def totals_by_profile() -> dict[str, dict]:
                       COUNT(cost_usd)                   AS priced
                  FROM usage_event GROUP BY profile_id""")
     }
+    if db.write_generation() == gen and db.available():
+        with _cache_lock:
+            _profile_totals_cache = (gen, raw)
+    return _format_totals(raw)
 
 
 def totals_by_project() -> dict[str, dict]:
     """tokens_by_project() computed in SQL, including its "skip events with no
     resolved project" rule."""
-    return {
+    global _project_totals_cache
+    gen = db.write_generation()
+    with _cache_lock:
+        if _project_totals_cache is not None and _project_totals_cache[0] == gen:
+            return _format_totals(_project_totals_cache[1])
+    raw = {
         r["project_id"]: {
             "tokens": int(r["tokens"] or 0),
-            "cost_usd": round(r["cost"], 4) if r["priced"] else None,
+            "cost": float(r["cost"] or 0.0),
+            "priced": int(r["priced"] or 0),
         }
         for r in db.query(
             """SELECT project_id,
@@ -211,6 +310,10 @@ def totals_by_project() -> dict[str, dict]:
                  FROM usage_event WHERE project_id IS NOT NULL AND project_id != ''
                 GROUP BY project_id""")
     }
+    if db.write_generation() == gen and db.available():
+        with _cache_lock:
+            _project_totals_cache = (gen, raw)
+    return _format_totals(raw)
 
 
 def latest_by_profile() -> dict[str, dict]:
@@ -219,7 +322,12 @@ def latest_by_profile() -> dict[str, dict]:
     Ordered by `datetime(ts)`, not by the raw string: SQLite normalizes an
     ISO-8601 timestamp's offset to UTC there, so a row imported from the old
     JSONL log with a local offset cannot sort ahead of a newer UTC one."""
-    return {
+    global _latest_profile_cache
+    gen = db.write_generation()
+    with _cache_lock:
+        if _latest_profile_cache is not None and _latest_profile_cache[0] == gen:
+            return {pid: dict(entry) for pid, entry in _latest_profile_cache[1].items()}
+    data = {
         r["profile_id"]: {"at": r["ts"], "model": r["model"],
                           "requested_model": r["requested_model"], "project_id": r["project_id"]}
         for r in db.query(
@@ -230,6 +338,10 @@ def latest_by_profile() -> dict[str, dict]:
                      FROM usage_event
                ) WHERE rn = 1""")
     }
+    if db.write_generation() == gen and db.available():
+        with _cache_lock:
+            _latest_profile_cache = (gen, data)
+    return {pid: dict(entry) for pid, entry in data.items()}
 
 
 # How far before a range's cutoff the SQL prefilter reaches. The column stores

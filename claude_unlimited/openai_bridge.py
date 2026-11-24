@@ -30,7 +30,10 @@ from . import openai_translate
 from .openai_translate import user_turn_index
 from .config import Profile
 from .openai_models import fallback_models, map_model
+from .upstream import _default_ssl_context
 from . import wire_formats
+
+_REAL_HTTPS_CONNECTION = http.client.HTTPSConnection
 
 CHATGPT_BACKEND_URL = "https://chatgpt.com/backend-api/codex/responses"
 API_KEY_BACKEND_URL = "https://api.openai.com/v1/responses"
@@ -380,7 +383,8 @@ def refresh_now(profile_id: str,
 def run(profile: Profile, stored_credential: str, body: bytes,
         timeout: float = DEFAULT_TIMEOUT_SECONDS, parity: Optional[dict] = None,
         context: Optional[ConversationContext] = None,
-        replay_reasoning: bool = True) -> OpenAIBridgeResult:
+        replay_reasoning: bool = True,
+        parsed_body: Optional[dict] = None) -> OpenAIBridgeResult:
     """Runs one Claude Code request through a codex-kind Profile: decode the
     credential, maybe refresh it, translate the Anthropic request body, make
     the HTTPS call, and return a lazily-translated body_chunks generator of
@@ -400,10 +404,13 @@ def run(profile: Profile, stored_credential: str, body: bytes,
     if is_subscription:
         cred = _refresh_if_needed(profile, cred)
 
-    try:
-        anthropic_body = json.loads(body) if body else {}
-    except json.JSONDecodeError as exc:
-        raise OpenAIBridgeError(f"Request body was not valid JSON: {exc}") from exc
+    if parsed_body is not None:
+        anthropic_body = parsed_body
+    else:
+        try:
+            anthropic_body = json.loads(body) if body else {}
+        except json.JSONDecodeError as exc:
+            raise OpenAIBridgeError(f"Request body was not valid JSON: {exc}") from exc
 
     target = map_model(
         anthropic_body.get("model"),
@@ -484,7 +491,11 @@ def run(profile: Profile, stored_credential: str, body: bytes,
         headers["Content-Length"] = str(len(payload))
 
         try:
-            conn = http.client.HTTPSConnection(parts.hostname, parts.port or 443, timeout=timeout)
+            if http.client.HTTPSConnection is _REAL_HTTPS_CONNECTION:
+                conn = http.client.HTTPSConnection(
+                    parts.hostname, parts.port or 443, timeout=timeout, context=_default_ssl_context())
+            else:
+                conn = http.client.HTTPSConnection(parts.hostname, parts.port or 443, timeout=timeout)
             conn.request("POST", parts.path or "/", body=payload, headers=headers)
             resp = conn.getresponse()
         except OSError as exc:
