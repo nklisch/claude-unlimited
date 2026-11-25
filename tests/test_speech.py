@@ -246,7 +246,7 @@ def test_every_setting_survives_a_save_and_load(pool_env):
                    "distribute_sessions_default": True, "keep_usage_fresh": False,
                    "model_parity": {"rows": []}, "eco_tier": "light", "speech_level": "ultra",
                    "codex_spend_credits": True, "return_to_preferred": True,
-                   "fable_limit_all_profiles": True, "context_1m": "prefer_200k"}
+                   "context_1m": "prefer_200k"}
     assert set(non_default) == {f.name for f in fields(Settings)}, "add the new field to this test"
     save_pool(Pool(profiles=[], settings=Settings(**non_default)))
     loaded = load_pool().settings
@@ -334,27 +334,24 @@ def test_the_codex_path_passes_the_percent_to_the_usage_row():
     assert "quota_5h_percent=_codex_5h_percent(result.headers)" in src
 
 
-def test_fable_limit_all_profiles_is_strict_and_the_retired_key_is_ignored(pool_env):
-    """Only an explicit true turns the override on. An older config carrying
-    the retired pool-wide model_limit_routing key (which meant something else)
-    loads cleanly and turns nothing on."""
+def test_the_retired_routing_settings_load_cleanly_and_turn_nothing_on(pool_env):
+    """An older config carrying the pool-wide Fable override, or the even
+    older per-model-divert key, loads cleanly; neither exists any more."""
     import claude_unlimited.config as config
     from claude_unlimited.config import load_pool
     config.CONFIG_FILE.write_text(json.dumps({"profiles": [], "settings": {
-        "model_limit_routing": True, "fable_limit_all_profiles": "true"}}))
+        "model_limit_routing": True, "fable_limit_all_profiles": True}}))
     loaded = load_pool().settings
-    assert loaded.fable_limit_all_profiles is False
     assert not hasattr(loaded, "model_limit_routing")
-    config.CONFIG_FILE.write_text(json.dumps({"profiles": [], "settings": {"fable_limit_all_profiles": True}}))
-    assert load_pool().settings.fable_limit_all_profiles is True
+    assert not hasattr(loaded, "fable_limit_all_profiles")
 
 
-def test_leave_on_fable_limit_loads_strictly_and_defaults_off(pool_env):
+def test_the_retired_profile_fable_switch_loads_cleanly(pool_env):
     import claude_unlimited.config as config
     from claude_unlimited.config import load_pool
     config.CONFIG_FILE.write_text(json.dumps({"profiles": [
         {"id": "a", "name": "A", "kind": "oauth", "leave_on_fable_limit": True},
-        {"id": "b", "name": "B", "kind": "oauth", "leave_on_fable_limit": "true"},
         {"id": "c", "name": "C", "kind": "api"},
     ], "settings": {}}))
-    assert [p.leave_on_fable_limit for p in load_pool().profiles] == [True, False, False]
+    assert [p.id for p in load_pool().profiles] == ["a", "c"]
+    assert not any(hasattr(p, "leave_on_fable_limit") for p in load_pool().profiles)

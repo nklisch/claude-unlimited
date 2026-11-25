@@ -34,9 +34,10 @@ per-request guard possible:
    for ten minutes and retry the same body — the worst possible answer to an
    oversized request. An OpenAI-shaped 400 relayed from the backend is not
    recognised at all.
-3. **The router already had the right shape.** `must_leave()` is a per-Profile
-   fact composed into both choosers; the capacity fit is a per-*request* fact
-   that composes the same way, without touching `ProfileRuntime.state`.
+3. **The router already had the right shape.** A spent per-model limit is a
+   fact composed into both choosers without touching `ProfileRuntime.state`;
+   the capacity fit is a per-*request* fact that composes the same way (model
+   room now rides on the same `RequestFit`).
 
 ## Decision
 
@@ -63,7 +64,7 @@ its backend cannot hold.** Concretely:
   never sized at all.
 * **Router**: `RequestFit(estimated_tokens, over_capacity)` and `fits()`;
   both choosers take `fit`. Over-capacity is treated like not-ELIGIBLE, **not**
-  like `must_leave`: a spent Fable week has "serve anyway, the provider says
+  like a spent model: no room for a model has "serve anyway, the provider says
   no" as its honest degrade; an overflow has none. A sticky current that no
   longer fits hands over with reason `window_handover`; when nothing fits the
   reason is `no_profile_fits_request`.

@@ -225,32 +225,32 @@ def test_add_profile_accepts_the_dashboard_form_payload(running_server):
     assert [p["live_agents"] for p in body["profiles"]] == [0, 0]
 
 
-def test_leave_on_fable_limit_is_on_the_wire_for_every_kind_and_settable(running_server):
-    """The Add Profile form and the detail panel both send it; /api/profiles
-    reports it for oauth, codex and api alike (the UI hides it for api)."""
+def test_the_retired_fable_switch_is_dropped_not_refused(running_server):
+    """An older dashboard tab still sends leave_on_fable_limit when it adds or
+    edits a profile. Where a model's requests go now follows each account's
+    usage readback, so the field is dropped, not a 400, and not on the wire."""
     base, token = running_server
     headers = {"X-CSRF-Token": token, "Content-Type": "application/json"}
     status, body = _request(f"{base}/api/profiles", "POST",
                             {"kind": "api", "credential": "sk-ant-api-12345678", "switch_threshold": 98,
                              "automatic": True, "auth_mode": "api_key", "name": "Key", "priority": 1,
-                             "forced_for_subagents": False, "leave_on_fable_limit": False}, headers=headers)
-    assert status == 201, body
-    assert body["profile"]["leave_on_fable_limit"] is False
-    status, body = _request(f"{base}/api/profiles", "POST",
-                            {"kind": "codex", "credential": "sk-openai-12345678", "switch_threshold": 98,
-                             "automatic": True, "auth_mode": "api_key", "name": "GPT", "priority": 2,
                              "forced_for_subagents": False, "leave_on_fable_limit": True}, headers=headers)
     assert status == 201, body
-    assert body["profile"]["leave_on_fable_limit"] is True
-    codex_id = body["profile"]["id"]
+    assert "leave_on_fable_limit" not in body["profile"]
+    key_id = body["profile"]["id"]
 
-    status, body = _request(f"{base}/api/profiles/{codex_id}", "PATCH",
-                            {"leave_on_fable_limit": False}, headers=headers)
+    status, body = _request(f"{base}/api/profiles/{key_id}", "PATCH",
+                            {"leave_on_fable_limit": False, "name": "Key 2"}, headers=headers)
     assert status == 200, body
-    assert body["profile"]["leave_on_fable_limit"] is False
+    assert body["profile"]["name"] == "Key 2"
+    assert "leave_on_fable_limit" not in body["profile"]
 
-    status, body = _request(f"{base}/api/profiles")
-    assert [(p["name"], p["leave_on_fable_limit"]) for p in body["profiles"]] == [("Key", False), ("GPT", False)]
+
+def test_status_lists_only_model_lanes_split_off_the_current_account(running_server):
+    base, _ = running_server
+    status, body = _request(f"{base}/api/status")
+    assert status == 200
+    assert body["model_lanes"] == []
 
 
 def test_presence_needs_csrf_and_marks_the_user_active(running_server, monkeypatch, tmp_path):

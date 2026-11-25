@@ -309,10 +309,6 @@ def _profile_to_public_dict(p, runtime=None, usage=None, in_use_now=False) -> di
         "codex_model": p.codex_model,
         "codex_reasoning_effort": p.codex_reasoning_effort,
         "forced_for_subagents": getattr(p, "forced_for_subagents", False),
-        # "Leave when Fable is spent" — the Profile's OWN switch, as configured.
-        # The pool-wide override (Settings.fable_limit_all_profiles) is not
-        # folded in here: the card shows what this Profile has set.
-        "leave_on_fable_limit": getattr(p, "leave_on_fable_limit", False),
         "state": state_value,
         "status_word": _STATUS_WORDS.get(state_value, state_value),
         "usage_5h_percent": runtime.last_usage_percent if runtime is not None else None,
@@ -645,6 +641,13 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 # Branch-routed agents never move current_profile_id; this is
                 # what they are actually on (profile id -> live agents).
                 "live_agents": _gateway.live_agent_counts(),
+                # Model lanes on a different account than the current one:
+                # "Fable requests are served by A" while everything else is on
+                # B, because B has spent its Fable week. Empty while nothing
+                # is split.
+                "model_lanes": [dict(lane, profile_name=(pool.get(lane["profile_id"]).name
+                                                         if pool.get(lane["profile_id"]) else None))
+                                for lane in _gateway.model_lanes()],
                 # Issue #3: `in_use_now` on /api/profiles is smoothed by a
                 # 15-minute grace so the Dashboard light does not flicker, so
                 # scripts using it as an idle signal see a false busy. These
@@ -1037,7 +1040,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     self._send_json(200, {"profile": _profile_to_public_dict(existing), "reused_existing": True})
                     return
 
-                p = profile_repo.create_profile(credential=credential, **body)
+                p = profile_repo.create_profile(credential=credential,
+                                                **profile_repo.without_retired_fields(body))
                 self._send_json(201, {"profile": _profile_to_public_dict(p)})
                 # Populate usage now rather than leaving the card blank until
                 # this account happens to serve a request.

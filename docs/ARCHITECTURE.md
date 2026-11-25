@@ -135,17 +135,45 @@ Precedence for one request, first match wins:
    (`branch_assigned`)
 5. **Normal rotation** — `router.choose()`, sticky-until-threshold.
 
-Orthogonal to that order: **"leave this profile when its Fable limit is spent"**
-(`Profile.leave_on_fable_limit`, off by default; `Settings.fable_limit_all_profiles` turns
-it on for every Profile). `_sync_snapshot` resolves the two into
-`ProfileRuntime.leave_on_fable_limit`, and `router.must_leave()` — the resolved switch AND
-`router.fable_spent()` — makes such an account a non-candidate for steps 4 and 5 and for a
-live branch pin (step 2 gives the pin up only when another eligible account can take it).
-It is derived per request from the Fable usage window (Anthropic) or from `blocked_models`
-(Codex: the GPT model Fable maps to is unavailable), never written into `state`. Steps 1
-and 3 and a standing Take over are honoured regardless, with one Activity line; with no
-alternative the session stays put (`fable_limit_no_alternative`). Routing never reads the
-requested model.
+Orthogonal to that order: **model lanes.** The usage readback is the only source of truth
+for whether an account has room for a model. A per-model weekly window (Anthropic's
+`weekly_scoped` rows, e.g. Fable) counts as spent at the profile's *weekly* switch
+threshold while it is still running. A Codex account has no room for a request when the
+GPT target that request resolves to on that profile is reported unavailable. The gateway
+resolves this per request into `RequestFit.no_room` and `RequestFit.bucket` (the
+request's model family), and both choosers filter on `router.has_room()`. Nothing is
+written into `state`.
+
+- **Room.** A request never goes to an account without room for its model while another
+  account has room. With none, it is served where it would have gone
+  (`model_limit_no_alternative`). Attempted accounts are excluded before that fallback.
+- **Fable reservation.** The winner is picked by the ordinary rules first: sticky current,
+  (priority, reset), or the branch ordering. Then a non-Fable request on a Claude
+  subscription that still has Fable is handed to a Claude subscription that has spent
+  its Fable week (`router.reserves_fable`, `fable_spent_subscriptions`;
+  `model_room_handover`). The swap is only ever between oauth Profiles, so it never
+  moves work to a paid key or a GPT-answered account the priority order wouldn't have
+  picked.
+- **Lanes.** While a family is spent on some enabled account (or a lane still holds
+  affinity), its requests route on `Gateway._lane_profile_ids[family]` instead of the
+  general pointer. Whenever a family becomes constrained, its lane is seeded with the
+  general pointer before any request is routed, so Fable stays where it last ran even if a
+  Sonnet turn moves the general pointer first. A lane request never moves the general
+  pointer. It commits its lane only on a successful `POST /v1/messages`, through one
+  helper for both response paths. A lane is dropped once its family is no longer spent
+  anywhere *and* it sits on the general pointer's account. Lanes live in memory only.
+- **Branches.** A lane request uses the pin key `branch + (family,)`, seeded from the
+  branch's own pin. A pin is given up for room or reservation only when
+  `choose_for_new_branch()`, with the same filters, would put it somewhere that has room
+  (and, for the reservation, on a Fable-spent Claude subscription). A subagent on the
+  forced-subagent Profile is never moved by lane policy. Live-agent counts count unique
+  `(session, agent)` pairs.
+- **Reading the model.** Only while a family is spent somewhere, a lane exists, or branch
+  identification already parsed the body: the shared parse, else a 4 KB prefix peek, else
+  a full parse. An unconstrained pool reads nothing.
+- Steps 1 and 3 and a standing Take over are honoured regardless, with one Activity line
+  per (account, family). A bare 429 still cools down the whole account and requests a
+  usage re-read: it doesn't say which model was refused, and the readback does.
 
 Distribute mode is `grant.distribute OR settings.distribute_sessions_default` — the
 per-session `code --distribute` flag, or the global Settings toggle. OR-ed, never assigned,

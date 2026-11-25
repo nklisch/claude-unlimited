@@ -76,6 +76,12 @@ claude-unlimited.service` still leaves it stopped.
   Writes are never replayed by this recovery path.
 - Linux credentials use disk storage first, so keyring outages do not
   break ordinary requests. See the storage policy below.
+- Each model goes to an account whose usage readback has room for it. When an
+  account's own weekly limit for one model is spent, only that model's
+  requests move. Other models prefer a Claude account that has already spent
+  its Fable week, so accounts with Fable left keep their shared windows for
+  Fable. This replaces the "leave this profile when its Fable limit is spent"
+  switches.
 
 Use `claude-unlimited code` (or `cu code`) to launch Claude Code through the
 pool. For the same 15-minute client timeout as the upstream socket timeout:

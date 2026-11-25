@@ -605,13 +605,14 @@ def test_credits_survive_a_restart(pool_env, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Codex per-model availability feeding "leave when Fable
-# is spent".
+# Codex per-model availability feeding model lanes.
 #
-# OpenAI reports availability keyed by the GPT model id, while the rule is
-# about a Claude model (Fable), and resolving one to the other needs the
-# parity list plus the model catalogue (file I/O). So the resolution happens
-# in gateway._blocked_models_for and router.py receives a plain set.
+# OpenAI reports availability keyed by the GPT model id, while routing is asked
+# about a Claude model, and resolving one to the other needs the parity list
+# plus the model catalogue (file I/O). blocked_models (resolved in
+# gateway._blocked_models_for) says which families are constrained somewhere;
+# whether THIS request has room is resolved per request against the GPT target
+# it maps to on each codex Profile, and router.py receives a plain set.
 # ---------------------------------------------------------------------------
 
 def _unavailable(gpt_model, resets_at=None):
@@ -619,17 +620,15 @@ def _unavailable(gpt_model, resets_at=None):
     return (ModelWindow(name=gpt_model, percent=100.0, resets_at=resets_at, active=True),)
 
 
-def test_a_codex_profile_counts_as_spent_when_fables_gpt_target_is_unavailable(pool_env):
-    """The whole point: claude-fable-5 maps to gpt-5.6-sol, and if OpenAI says
-    that model is unavailable on this account the account has spent its
-    Fable week — the Codex counterpart of Anthropic's Fable bucket."""
+def test_a_codex_profile_has_no_room_for_a_request_whose_gpt_target_is_unavailable(pool_env):
+    """claude-fable-5 maps to gpt-5.6-sol; if OpenAI says that model is
+    unavailable on this account, a Fable request has no room there — the
+    Codex counterpart of Anthropic's Fable bucket. An Opus request, mapped to
+    another target, still does."""
     from datetime import datetime, timedelta, timezone
+    from claude_unlimited.gateway import _codex_targets, _no_room
 
-    save_pool(Pool(profiles=[
-        _codex_profile(priority=1, leave_on_fable_limit=True),
-        Profile(id="a", name="A", kind="oauth", priority=2, automatic=True, enabled=True),
-    ]))
-
+    save_pool(Pool(profiles=[_codex_profile(priority=1)]))
     gw = Gateway(transport=lambda req: None)
     gw.runtime_snapshot()   # prime
     later = datetime.now(timezone.utc) + timedelta(hours=3)
@@ -638,33 +637,35 @@ def test_a_codex_profile_counts_as_spent_when_fables_gpt_target_is_unavailable(p
     gw.runtime_snapshot()   # re-sync recomputes blocked_models
 
     assert "claude-fable-5" in gw._runtime["c"].blocked_models
-
-    from claude_unlimited.router import fable_spent, must_leave
     now = datetime.now(timezone.utc)
-    assert fable_spent(gw._runtime["c"], now) is True
-    assert must_leave(gw._runtime["c"], now) is True
+    runtimes = list(gw._runtime.values())
+    pool = load_pool()
+    assert _no_room(runtimes, "Fable", _codex_targets(pool, "claude-fable-5"), now) == {"c"}
+    assert _no_room(runtimes, "Opus", _codex_targets(pool, "claude-opus-5-5"), now) == frozenset()
 
 
-def test_an_unavailable_non_fable_target_does_not_count_as_fable_spent(pool_env):
-    """Only the Fable bucket drives the rule. Opus maps to a different GPT
-    target; that one being unavailable is not a spent Fable week."""
+def test_room_is_judged_on_the_gpt_target_not_the_model_family(pool_env):
+    """Review finding: two versions of one family can map to different GPT
+    targets, so "a blocked model in the Opus family" must not keep every Opus
+    request off the account — only the one whose own target is unavailable."""
     from datetime import datetime, timedelta, timezone
     from claude_unlimited import openai_models
+    from claude_unlimited.gateway import _no_room
 
-    save_pool(Pool(profiles=[_codex_profile(leave_on_fable_limit=True)]))
+    save_pool(Pool(profiles=[_codex_profile()]))
     gw = Gateway(transport=lambda req: None)
     gw.runtime_snapshot()
     opus_target = openai_models.map_model("claude-opus-5-5").model
-    fable_target = openai_models.map_model("claude-fable-5").model
-    assert opus_target != fable_target, "the default parity must keep them apart for this test"
     later = datetime.now(timezone.utc) + timedelta(hours=3)
     with gw._lock:
         gw._runtime["c"].model_usage = _unavailable(opus_target, later)
     gw.runtime_snapshot()
-
-    from claude_unlimited.router import fable_spent
-    assert "claude-opus-5-5" in gw._runtime["c"].blocked_models   # the default Opus row
-    assert fable_spent(gw._runtime["c"], datetime.now(timezone.utc)) is False
+    now = datetime.now(timezone.utc)
+    runtimes = list(gw._runtime.values())
+    assert _no_room(runtimes, "Opus", {"c": opus_target.lower()}, now) == {"c"}
+    assert _no_room(runtimes, "Opus", {"c": "gpt-some-other-target"}, now) == frozenset()
+    # An oauth bucket name never blocks a codex account by itself.
+    assert _no_room(runtimes, "Opus", {}, now) == frozenset()
 
 
 def test_an_available_codex_model_does_not_block(pool_env):
@@ -737,7 +738,7 @@ def test_blocked_models_survives_the_per_tick_runtime_rebuild(pool_env):
 
 
 def test_a_non_codex_profile_never_gets_blocked_models(pool_env):
-    """Anthropic reports a percentage per model, which fable_spent() tests
+    """Anthropic reports a percentage per model, which model_spent() tests
     directly; mirroring it into this set too would double-count."""
     from datetime import datetime, timedelta, timezone
     from claude_unlimited.observation import ModelWindow
@@ -754,10 +755,10 @@ def test_a_non_codex_profile_never_gets_blocked_models(pool_env):
     assert gw._runtime["a"].blocked_models == frozenset()
 
 
-def test_a_real_session_leaves_a_codex_account_whose_fable_target_is_unavailable(pool_env, monkeypatch):
-    """End to end, not just the predicate: with the switch on, EVERY request —
-    an Opus one included — must come back served by the Claude account; with
-    the switch off the codex account keeps serving."""
+def test_a_real_session_sends_only_fable_off_a_codex_account_whose_fable_target_is_unavailable(pool_env, monkeypatch):
+    """End to end: the Fable request is served by the Claude account; the Opus
+    request, whose GPT target is fine, is still served by the codex account
+    (priority 1), and the Fable turn did not move the general pointer."""
     from datetime import datetime, timedelta, timezone
     from claude_unlimited.upstream import UpstreamResponse
 
@@ -772,49 +773,36 @@ def test_a_real_session_leaves_a_codex_account_whose_fable_target_is_unavailable
                      "anthropic-ratelimit-unified-5h-reset": "1799999999"},
             body_chunks=iter([b"ok"]), connection=FakeConnection())
 
-    served = {}
+    served = []
 
     def ok_run(profile, credential, body, timeout=120, parity=None, context=None):
-        served["hit"] = profile.id
+        served.append(profile.id)
         return OpenAIBridgeResult(status=200, headers={"content-type": "text/event-stream"},
                                    body_chunks=iter([b"event: message_stop\ndata: {}\n\n"]))
 
     monkeypatch.setattr(gateway_module.openai_bridge, "run", ok_run)
     later = datetime.now(timezone.utc) + timedelta(hours=3)
-
-    # Switch ON: the whole session leaves, whatever the model.
     save_pool(Pool(profiles=[
-        _codex_profile(priority=1, leave_on_fable_limit=True),
+        _codex_profile(priority=1),
         Profile(id="a", name="A", kind="oauth", priority=2, automatic=True, enabled=True),
     ]))
     gw = Gateway(transport=transport)
     gw.runtime_snapshot()
     with gw._lock:
         gw._runtime["c"].model_usage = _unavailable("gpt-5.6-sol", later)
-    for model in (b'{"model": "claude-fable-5"}', b'{"model": "claude-opus-5"}'):
-        result = gw.handle("POST", "/v1/messages", {}, model)
+
+    def send(body):
+        result = gw.handle("POST", "/v1/messages", {}, body)
         if result.body_chunks:
             list(result.body_chunks)
-        assert result.profile_id == "a"
-    assert "hit" not in served, "the codex profile must not be asked to serve"
+        return result.profile_id
 
-    # Switch OFF: nothing changes — the codex account serves as it always did.
-    # A FRESH gateway with the pointer cleared: choose() is sticky on "a" after
-    # the handover above, and that stickiness is deliberate.
-    save_pool(Pool(profiles=[
-        _codex_profile(priority=1),
-        Profile(id="a", name="A", kind="oauth", priority=2, automatic=True, enabled=True),
-    ]))
-    fresh = Gateway(transport=transport)
-    fresh.runtime_snapshot()
-    with fresh._lock:
-        fresh._current_profile_id = None
-        fresh._runtime["c"].model_usage = _unavailable("gpt-5.6-sol", later)
-    result2 = fresh.handle("POST", "/v1/messages", {}, b'{"model": "claude-opus-5"}')
-    if result2.body_chunks:
-        list(result2.body_chunks)
-    assert result2.profile_id == "c"
-    assert served.get("hit") == "c"
+    assert send(b'{"model": "claude-fable-5"}') == "a"
+    assert served == [], "the codex profile must not be asked to serve Fable"
+    assert send(b'{"model": "claude-opus-5"}') == "c"
+    assert served == ["c"]
+    assert send(b'{"model": "claude-fable-5"}') == "a"
+    assert gw._current_profile_id == "c"
 
 
 def test_an_explicit_pin_still_reaches_a_codex_account_with_an_unavailable_model(pool_env, monkeypatch):
@@ -825,7 +813,7 @@ def test_an_explicit_pin_still_reaches_a_codex_account_with_an_unavailable_model
     from claude_unlimited.config import Settings
 
     save_pool(Pool(profiles=[
-        _codex_profile(priority=1, leave_on_fable_limit=True),
+        _codex_profile(priority=1),
         Profile(id="a", name="A", kind="oauth", priority=2, automatic=True, enabled=True),
     ]))
 

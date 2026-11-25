@@ -130,7 +130,7 @@ def _validate_field_types(**changes) -> None:
     _num("token_threshold", kind=int, minimum=0, allow_none=True)
     _num("monthly_budget_cap", kind=(int, float), minimum=0, allow_none=True)
 
-    for key in ("enabled", "automatic", "forced_for_subagents", "leave_on_fable_limit"):
+    for key in ("enabled", "automatic", "forced_for_subagents"):
         if key in changes and not isinstance(changes[key], bool):
             raise ValidationError(f"{key} must be true or false.")
 
@@ -244,7 +244,6 @@ def create_profile(
     codex_model: Optional[str] = None,
     codex_reasoning_effort: Optional[str] = None,
     forced_for_subagents: bool = False,
-    leave_on_fable_limit: bool = False,
     credential_already_encoded: bool = False,
     weekly_switch_threshold: Optional[float] = None,
 ) -> Profile:
@@ -262,7 +261,7 @@ def create_profile(
         default_model=default_model, force_model=force_model, tag_color=tag_color, plan=plan,
         codex_model=codex_model, codex_reasoning_effort=codex_reasoning_effort,
         claude_config_dir=claude_config_dir, codex_home=codex_home,
-        forced_for_subagents=forced_for_subagents, leave_on_fable_limit=leave_on_fable_limit,
+        forced_for_subagents=forced_for_subagents,
     )
     if priority is not None:
         _validate_field_types(priority=priority)
@@ -304,7 +303,6 @@ def create_profile(
         codex_model=codex_model,
         codex_reasoning_effort=codex_reasoning_effort,
         forced_for_subagents=forced_for_subagents,
-        leave_on_fable_limit=leave_on_fable_limit,
     )
 
     if credential_already_encoded:
@@ -423,13 +421,24 @@ def _record_released_forced_subagents(released: list[Profile], claimant: Profile
                         meta=f"moved to {claimant.name} (it was disabled)")
 
 
+# Profile fields that no longer exist. An older dashboard tab or an older
+# export may still send them; they are dropped rather than refused, because
+# where a model's requests go now follows each account's usage readback.
+RETIRED_PROFILE_FIELDS = frozenset({"leave_on_fable_limit"})
+
+
+def without_retired_fields(fields: dict) -> dict:
+    return {k: v for k, v in fields.items() if k not in RETIRED_PROFILE_FIELDS}
+
+
 def update_profile(profile_id: str, **changes) -> Profile:
     allowed = {
         "name", "priority", "switch_threshold", "weekly_switch_threshold", "enabled", "automatic",
         "default_model", "force_model", "monthly_budget_cap", "token_threshold", "tag_color", "base_url", "auth_mode", "plan",
         "claude_config_dir", "codex_home", "codex_model", "codex_reasoning_effort",
-        "forced_for_subagents", "leave_on_fable_limit",
+        "forced_for_subagents",
     }
+    changes = without_retired_fields(changes)
     unknown = set(changes) - allowed
     if unknown:
         raise ValidationError(f"Cannot change fields: {sorted(unknown)}")

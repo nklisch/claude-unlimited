@@ -1299,16 +1299,17 @@ function subagentTag(p) {
   if (!p.forced_for_subagents) return '';
   return `<span class="subagent-tag" title="${esc(t('profiles.forced_subagents_tag_title'))}">${SUBAGENT_TAG_ICON}<span>${esc(t('profiles.forced_subagents_tag'))}</span></span>`;
 }
-// The "Leaves on Fable limit" marker: this Profile's own switch is on, so a
-// session on it moves elsewhere the moment its Fable week is spent. Same
-// shape as the subagent tag, for the same reason — a routing rule that could
-// move a session must never be invisible. The pool-wide override is not
-// reflected here: it is a Settings toggle, and this tag shows the Profile's
-// own configuration.
-const FABLE_TAG_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>';
-function fableLeaveTag(p) {
-  if (!p.leave_on_fable_limit || p.kind === 'api') return '';
-  return `<span class="subagent-tag" title="${esc(t('profiles.leave_fable_tag_title'))}">${FABLE_TAG_ICON}<span>${esc(t('profiles.leave_fable_tag'))}</span></span>`;
+// Model lanes this Profile is serving while the current account is another
+// one: "Serving Fable" on the account that still has Fable room, when the
+// account everything else runs on has spent its Fable week. From
+// /api/status, which lists only lanes that are actually split off.
+function modelLanesOf(p) {
+  const lanes = (_lastStatus && Array.isArray(_lastStatus.model_lanes)) ? _lastStatus.model_lanes : [];
+  return lanes.filter((lane) => lane && lane.profile_id === p.id).map((lane) => String(lane.bucket || ''));
+}
+function laneTag(p) {
+  return modelLanesOf(p).map((bucket) =>
+    `<span class="live-agents-pill" title="${esc(t('profiles.lane_tag_title').replace('{model}', bucket))}">${esc(t('profiles.lane_tag').replace('{model}', bucket))}</span>`).join('');
 }
 
 // How many Claude Code agents (main agents and subagents) are pinned to this
@@ -1580,7 +1581,7 @@ function usageWindowLabelOrBlank(rawLabel) {
 }
 
 function renderProfileCard(p) {
-  const isActive = (_lastStatus && _lastStatus.current_profile_id === p.id) || p.live_agents > 0;
+  const isActive = (_lastStatus && _lastStatus.current_profile_id === p.id) || p.live_agents > 0 || modelLanesOf(p).length > 0;
   const statusColors = STATUS_COLORS[p.status_word] || { color: 'var(--good)', bg: 'var(--good-soft)' };
   // The plan badge already names the tier, so this carries only the detail
   // it has no room for: the base_url. A chatgpt_subscription codex Profile
@@ -1626,7 +1627,7 @@ function renderProfileCard(p) {
       <div class="p-top">
         <div class="p-icon${tagClass}${p.kind === 'codex' ? ' kind-codex' : ''}">${kindIcon(p)}</div>
         <span class="p-name">${esc(p.name)}</span>
-        ${planBadge(p)}${subagentTag(p)}${fableLeaveTag(p)}${liveAgentsPill(p)}
+        ${planBadge(p)}${subagentTag(p)}${laneTag(p)}${liveAgentsPill(p)}
         ${p.in_use_now ? `<span class="used-now-pill"><span class="used-now-dot"></span>${esc(t('profiles.used_now_tag'))}</span>` : ''}
         ${creditsPill(p)}
         ${kindLabel ? `<span class="p-kind">${kindLabel}</span>` : ''}
@@ -1719,7 +1720,7 @@ function oauthKindLabel(p) {
 }
 
 function renderProfileTableRow(p) {
-  const isActive = (_lastStatus && _lastStatus.current_profile_id === p.id) || p.live_agents > 0;
+  const isActive = (_lastStatus && _lastStatus.current_profile_id === p.id) || p.live_agents > 0 || modelLanesOf(p).length > 0;
   const kindLabel = oauthKindLabel(p);
   const has5h = p.usage_5h_percent !== null && p.usage_5h_percent !== undefined;
   const has7d = p.usage_7d_percent !== null && p.usage_7d_percent !== undefined;
@@ -1764,7 +1765,7 @@ function renderProfileTableRow(p) {
       <div class="row-name-cell">
         <div class="p-icon${tagClass}${p.kind === 'codex' ? ' kind-codex' : ''}">${kindIcon(p)}</div>
         <div class="row-name-text">
-          <div class="p-name">${esc(p.name)} ${planBadge(p)}${subagentTag(p)}${fableLeaveTag(p)}${liveAgentsPill(p)}${p.in_use_now ? `<span class="used-now-pill"><span class="used-now-dot"></span>${esc(t('profiles.used_now_tag'))}</span>` : ''}${creditsPill(p)}</div>
+          <div class="p-name">${esc(p.name)} ${planBadge(p)}${subagentTag(p)}${laneTag(p)}${liveAgentsPill(p)}${p.in_use_now ? `<span class="used-now-pill"><span class="used-now-dot"></span>${esc(t('profiles.used_now_tag'))}</span>` : ''}${creditsPill(p)}</div>
           <div class="p-kind">${kindLabel}</div>${modelUsageChips(p)}
         </div>
       </div>
@@ -2222,10 +2223,6 @@ function openProfileDetailModal(profileId) {
   document.getElementById('pd_priority_val').textContent = String(p.priority);
   document.getElementById('pd_automatic_toggle').classList.toggle('off', !p.automatic);
   setForcedSubagentsToggle('pd', !!p.forced_for_subagents);
-  // An API key never reports a Fable limit, so the switch is meaningless
-  // there and hidden; the value still round-trips untouched.
-  document.getElementById('pd_leave_fable_row').style.display = isApi ? 'none' : '';
-  document.getElementById('pd_leave_fable_toggle').classList.toggle('off', !p.leave_on_fable_limit);
   document.getElementById('pd_automatic_sub').textContent = p.automatic ? t('profiles.automatic_on_sub') : t('profiles.automatic_off_sub');
   _pdSelectedTagColor = p.tag_color || null;
   renderDetailTagRow();
@@ -2255,7 +2252,6 @@ async function saveProfileDetail() {
     priority: Number(document.getElementById('pd_priority_val').textContent),
     automatic: !document.getElementById('pd_automatic_toggle').classList.contains('off'),
     forced_for_subagents: !document.getElementById('pd_forced_subagents_toggle').classList.contains('off'),
-    leave_on_fable_limit: !document.getElementById('pd_leave_fable_toggle').classList.contains('off'),
     tag_color: _pdSelectedTagColor,
   };
   if (isApi) {
@@ -3108,7 +3104,6 @@ async function loadSettings() {
     setToggleState(document.getElementById('usageFreshToggle'), settings.keep_usage_fresh);
     setToggleState(document.getElementById('codexSpendCreditsToggle'), settings.codex_spend_credits);
     setToggleState(document.getElementById('returnPreferredToggle'), settings.return_to_preferred);
-    setToggleState(document.getElementById('fableLimitAllToggle'), settings.fable_limit_all_profiles);
     refreshCodexCreditsVisibility();
     renderNotifList(settings);
     const context1m = settings.context_1m || 'force_1m';
@@ -3292,11 +3287,6 @@ function renderContext1mVerdict(preview) {
     div.textContent = line;
     return div;
   }));
-}
-
-async function toggleFableLimitAll() {
-  const el = document.getElementById('fableLimitAllToggle');
-  await patchSettingToggle(el, 'fable_limit_all_profiles', el.classList.contains('off'));
 }
 
 async function toggleReturnPreferred() {
@@ -3571,9 +3561,6 @@ function selectType(type) {
   document.getElementById('f_threshold_wrap').style.display = type === 'api' ? 'none' : '';
   document.getElementById('f_weekly_threshold_wrap').style.display = type === 'api' ? 'none' : '';
   document.getElementById('f_token_threshold_wrap').style.display = type === 'api' ? '' : 'none';
-  // An API key reports no Fable limit, so "leave when it is spent" has
-  // nothing to act on there.
-  document.getElementById('f_leave_fable_wrap').style.display = type === 'api' ? 'none' : '';
   document.getElementById('saveBtn').style.display = (type === 'import' || type === 'oauth' || codexChatgpt) ? 'none' : '';
 }
 
@@ -3646,7 +3633,6 @@ function openModal() {
   renderAddProfileTagRow();
   document.getElementById('f_automatic_toggle').classList.remove('off');
   setForcedSubagentsToggle('f', false);
-  document.getElementById('f_leave_fable_toggle').classList.add('off');
   document.getElementById('advancedBody').classList.add('open');
   document.getElementById('advancedToggle').classList.add('open');
   document.getElementById('importStatus').style.display = 'none';
@@ -3674,7 +3660,6 @@ async function submitProfile() {
     priority: Number(document.getElementById('f_priority_val').textContent),
     automatic: !document.getElementById('f_automatic_toggle').classList.contains('off'),
     forced_for_subagents: !document.getElementById('f_forced_subagents_toggle').classList.contains('off'),
-    leave_on_fable_limit: !document.getElementById('f_leave_fable_toggle').classList.contains('off'),
   };
   if (_selectedTagColor) payload.tag_color = _selectedTagColor;
   if (kind === 'api') {
@@ -4198,7 +4183,6 @@ document.getElementById('distributeDefaultToggle').addEventListener('click', tog
 document.getElementById('usageFreshToggle').addEventListener('click', toggleUsageFresh);
 document.getElementById('settingsRetryBtn').addEventListener('click', () => loadSettings());
 document.getElementById('returnPreferredToggle').addEventListener('click', toggleReturnPreferred);
-document.getElementById('fableLimitAllToggle').addEventListener('click', toggleFableLimitAll);
 document.getElementById('codexSpendCreditsToggle').addEventListener('click', toggleCodexSpendCredits);
 document.getElementById('autostartToggle').addEventListener('click', toggleAutostart);
 document.getElementById('regenTokenBtn').addEventListener('click', regeneratePlaceholderToken);
@@ -4297,13 +4281,6 @@ function setForcedSubagentsToggle(prefix, on) {
   toggle.addEventListener('click', () => {
     setForcedSubagentsToggle(prefix, toggle.classList.contains('off'));
   });
-});
-// "Leave this profile when its Fable limit is spent" — a plain on/off, no
-// warning block: it only ever moves a session, never pins one.
-['f', 'pd'].forEach((prefix) => {
-  const toggle = document.getElementById(`${prefix}_leave_fable_toggle`);
-  if (!toggle) return;
-  toggle.addEventListener('click', () => toggle.classList.toggle('off'));
 });
 document.querySelectorAll('[data-pd-step]').forEach((btn) => {
   btn.addEventListener('click', () => {

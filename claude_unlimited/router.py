@@ -12,6 +12,12 @@ Rotation rules:
     not a state change away from ELIGIBLE.
   - Tie-break among equally-eligible Profiles: lowest priority number wins;
     among equal priority, whichever has the freshest (or no) usage snapshot.
+  - Model room: a request never goes to an account whose usage readback says
+    the request's model is spent there while another account has room for it
+    (RequestFit.no_room, resolved by the gateway).
+  - Fable reservation: a non-Fable request leaves a Claude subscription that
+    still has Fable room for another Claude subscription that has spent its
+    Fable week, so the shared windows Fable also draws on are kept for Fable.
 """
 
 from __future__ import annotations
@@ -58,8 +64,9 @@ class ProfileRuntime:
     resets_at_7d: Optional[datetime] = None
     window_label: Optional[str] = None  # None means "assume 5h"; see observation.UsageSnapshot
     window_label_7d: Optional[str] = None  # None means "assume 7d" (Anthropic) or "no second window" (codex); the Dashboard tells them apart by whether last_usage_percent_7d is also None
-    # Per-model weekly windows (e.g. Fable), from usage reads only. The Fable
-    # one drives fable_spent(); the rest are display-only.
+    # Per-model weekly windows (e.g. Fable), from usage reads only. On an
+    # oauth Profile model_spent() reads them; on a codex Profile they are
+    # GPT-model availability, which the gateway resolves per request.
     model_usage: tuple = ()
     # Prepaid credits a codex backend reported (issue #6). None = never seen
     # (any non-codex Profile, or one whose backend says nothing about them),
@@ -71,21 +78,13 @@ class ProfileRuntime:
     # prepaid, credits are real money per request, so this is off unless the
     # user turned it on.
     may_spend_credits: bool = False
-    # Claude model BASE ids this Profile cannot currently serve, precomputed
-    # where the parity map and a clock are available (gateway._sync_snapshot).
-    #
-    # Only codex Profiles populate it. Anthropic reports a PERCENTAGE per
-    # model, which fable_spent() can test directly against the threshold;
-    # OpenAI reports only availability, keyed by the GPT model id — and
-    # resolving a Claude id to its GPT target needs the parity list and the
-    # model catalogue, which is file I/O this module must not do.
+    # Claude model BASE ids whose parity target this codex Profile reports
+    # unavailable, precomputed where the parity map and a clock are available
+    # (gateway._sync_snapshot). Only says WHICH model families are constrained
+    # somewhere in the pool (the gateway's lane activation); whether THIS
+    # request can be served is resolved per request into RequestFit.no_room,
+    # because two versions of one family can map to different GPT targets.
     blocked_models: frozenset = frozenset()
-    # RESOLVED "leave when Fable is spent" switch: the Profile's own
-    # `leave_on_fable_limit` OR the pool-wide `fable_limit_all_profiles`
-    # override, computed by gateway._sync_snapshot. While True and the Fable
-    # bucket is spent (fable_spent), this account is not a rotation candidate
-    # and a session on it moves — every model, not only Fable requests.
-    leave_on_fable_limit: bool = False
     credential_seen: Optional[str] = None  # last config.Profile.credential_updated_at this runtime reacted to; see gateway.py's _sync_snapshot
     # Consecutive ShortRateLimit/ProviderUnavailable observations carrying no
     # retry_after_seconds, driving _cooldown_deadline's escalation. Reset to
@@ -93,6 +92,10 @@ class ProfileRuntime:
     # retry_after_seconds.
     consecutive_unretryable_failures: int = 0
     weekly_switch_threshold: float = 98.0
+    # config.Profile.kind (oauth | api | codex). Only the Fable reservation
+    # reads it: that rule moves traffic between Claude subscriptions and never
+    # into a paid key or a GPT-answered account.
+    kind: str = "oauth"
 
 
 @dataclass
@@ -104,7 +107,7 @@ class PoolSnapshot:
 @dataclass(frozen=True)
 class RoutingDecision:
     profile_id: Optional[str]
-    reason: str  # "sticky" | "rotated" | "no_eligible_profile" | "fable_limit_handover" | "fable_limit_no_alternative" | "branch_assigned" | "window_handover" | "no_profile_fits_request"
+    reason: str  # "sticky" | "rotated" | "no_eligible_profile" | "model_limit_handover" | "model_room_handover" | "model_limit_no_alternative" | "branch_assigned" | "window_handover" | "no_profile_fits_request"
 
 
 @dataclass(frozen=True)
@@ -115,15 +118,26 @@ class RequestFit:
 
     `estimated_tokens` is the conversation's estimated input size on an
     OpenAI backend; `over_capacity` the profile_ids whose backend window it
-    exceeds. Only codex Profiles can ever be in the set: Claude Code sizes an
-    Anthropic account's window itself. None (the common case, a body under
-    the cheap byte floor) means "fits everywhere" and costs nothing.
+    exceeds. Only codex Profiles can ever be in that set: Claude Code sizes an
+    Anthropic account's window itself.
 
-    Per REQUEST, not per snapshot: the fact varies with every body, so it
-    cannot live on ProfileRuntime, and it is never a state transition — the
-    same account serves every smaller conversation."""
+    `no_room` is the profile_ids whose usage readback says THIS request's
+    model is spent there (an oauth model window past its weekly threshold, or
+    the GPT target the request resolves to on a codex Profile reported
+    unavailable). `bucket` is the request's model family as the provider
+    names it ("Fable", "Sonnet", ...), None when unknown or unrestricted.
+
+    None (the common case: nothing is constrained and the body is under the
+    cheap byte floor) means "fits everywhere, room everywhere" and costs
+    nothing.
+
+    Per REQUEST, not per snapshot: the facts vary with every body, so they
+    cannot live on ProfileRuntime, and they are never a state transition —
+    the same account serves every other request."""
     estimated_tokens: int = 0
     over_capacity: frozenset = frozenset()
+    no_room: frozenset = frozenset()
+    bucket: Optional[str] = None
 
 
 def fits(p: ProfileRuntime, fit: Optional[RequestFit]) -> bool:
@@ -131,97 +145,138 @@ def fits(p: ProfileRuntime, fit: Optional[RequestFit]) -> bool:
     return fit is None or p.profile_id not in fit.over_capacity
 
 
-# The bucket every "leave when Fable is spent" decision is about, expressed as
-# a model id so openai_models' own family/bucket resolution names it rather
-# than a second hardcoded string: model_bucket_name("claude-fable") == "Fable".
+def has_room(p: ProfileRuntime, fit: Optional[RequestFit]) -> bool:
+    """Whether this account's usage readback leaves room for this request's
+    model. Derived per request and never a state transition: the account
+    serves every other model exactly as before."""
+    return fit is None or p.profile_id not in fit.no_room
+
+
+# The bucket the Fable reservation is about, expressed as a model id so
+# openai_models' own family resolution names it rather than a second
+# hardcoded string: model_bucket_name("claude-fable") == "Fable".
 FABLE_MODEL_ID = "claude-fable"
 
 
-def fable_spent(p: ProfileRuntime, now: datetime) -> bool:
-    """Whether THIS account's Fable weekly limit is spent — the one per-model
-    bucket the pool acts on (issue #2, reworked: the whole session leaves).
+def fable_bucket() -> str:
+    from .openai_models import model_bucket_name
 
-    Derived per request and never a state transition: nothing is written to
-    `state`, and the account becomes a candidate again the moment a usage read
-    shows room or the bucket's own reset passes.
+    return model_bucket_name(FABLE_MODEL_ID)
 
-      * Anthropic reports a PERCENTAGE per model: a `model_usage` window named
-        Fable (case-insensitive) at or past this Profile's switch_threshold is
-        spent — unless its own resets_at has already passed, in which case it
-        is stale, not spent: the next read replaces it, and until then it must
-        not hold an account back.
-      * Codex reports only AVAILABILITY, keyed by the GPT id, resolved by the
-        gateway into `blocked_models` (Claude base ids): the account is spent
-        when the Claude model it cannot serve is a Fable one.
 
-    No bucket at all (api Profiles, an account whose plan has no Fable limit)
-    reads as NOT spent."""
-    from .openai_models import bucket_matches, model_bucket_name
+def same_bucket(a: Optional[str], b: Optional[str]) -> bool:
+    """Bucket names compare case-folded: ours come from a model id, the
+    provider's from its display name."""
+    return isinstance(a, str) and isinstance(b, str) and a.strip().lower() == b.strip().lower()
 
-    fable_bucket = model_bucket_name(FABLE_MODEL_ID)
-    if p.blocked_models and any(bucket_matches(m, fable_bucket) for m in p.blocked_models):
-        return True
 
+def model_spent(p: ProfileRuntime, bucket: Optional[str], now: datetime) -> bool:
+    """Whether THIS oauth account's usage readback says `bucket`'s own weekly
+    window is spent: a `model_usage` window of that name at or past the
+    Profile's weekly switch threshold (it is a weekly window), still running.
+    A window past its own resets_at is stale, not spent — the next read
+    replaces it, and until then it must not hold an account back.
+
+    No such window (api Profiles, a plan without that limit) reads as NOT
+    spent. Codex Profiles report GPT-model availability instead, resolved per
+    request by the gateway, so they are never spent here."""
+    if not bucket or p.kind == "codex":
+        return False
     for window in p.model_usage:
-        if not bucket_matches(FABLE_MODEL_ID, getattr(window, "name", None)):
-            continue
-        if window.percent < p.switch_threshold:
-            return False
-        resets_at = getattr(window, "resets_at", None)
-        return resets_at is None or now < resets_at
+        if same_bucket(getattr(window, "name", None), bucket):
+            return _window_spent(window.percent, getattr(window, "resets_at", None),
+                                 p.weekly_switch_threshold, now)
     return False
 
 
-def must_leave(p: ProfileRuntime, now: datetime) -> bool:
-    """Whether Rotation must treat this account as not-a-candidate right now:
-    its resolved "leave when Fable is spent" switch is on AND its Fable weekly
-    limit is spent. With the switch off, a spent Fable bucket changes nothing —
-    the account routes exactly as it always has."""
-    return bool(p.leave_on_fable_limit) and fable_spent(p, now)
+def reserves_fable(p: ProfileRuntime, fit: Optional[RequestFit], now: datetime) -> bool:
+    """Whether this account should step aside for this request to keep its
+    Fable room: a Claude subscription that still has Fable left, and a
+    request that is not Fable. Only ever acted on when another Claude
+    subscription that has spent its Fable week can take the request
+    (fable_spent_subscriptions)."""
+    if fit is None or p.kind != "oauth":
+        return False
+    fable = fable_bucket()
+    return not same_bucket(fit.bucket, fable) and not model_spent(p, fable, now)
 
 
-def choose(pool: PoolSnapshot, now: datetime, fit: Optional[RequestFit] = None) -> RoutingDecision:
+def fable_spent_subscriptions(candidates: list, now: datetime) -> list:
+    """The Claude subscriptions among `candidates` (order kept) whose Fable
+    week is spent — where non-Fable work on a Fable-holding Claude account
+    goes instead. Never a codex or api account: the reservation must not move
+    Claude traffic to a GPT-answered account or a paid key."""
+    fable = fable_bucket()
+    return [p for p in candidates if p.kind == "oauth" and model_spent(p, fable, now)]
+
+
+def _rotation_key(p: ProfileRuntime) -> tuple:
+    return (p.priority, _reset_sort_key(p))
+
+
+def choose(pool: PoolSnapshot, now: datetime, fit: Optional[RequestFit] = None,
+           exclude: frozenset = frozenset()) -> RoutingDecision:
+    """Pick the account for the next request on the pointer in
+    `pool.current_profile_id` — the general rotation pointer, or a model
+    lane's own (see gateway's lanes). `exclude` is the accounts already tried
+    and failed for this request: they are out before the room filter AND
+    before the serve-anyway degrade, so a request is never handed straight
+    back to the account that just refused it while another could take it."""
     current = _find(pool, pool.current_profile_id)
-    if current is not None and current.state == ProfileState.ELIGIBLE \
-            and not must_leave(current, now) and fits(current, fit):
-        return RoutingDecision(profile_id=current.profile_id, reason="sticky")
-
     eligible = [
         p
         for p in pool.profiles
         if p.state == ProfileState.ELIGIBLE and (p.automatic or p.profile_id == pool.current_profile_id)
+        and p.profile_id not in exclude
     ]
-    # Over capacity is treated like not-ELIGIBLE, NOT like must_leave: a
-    # spent Fable week has "serve anyway, the provider says no" as its honest
+    if not eligible:
+        return RoutingDecision(profile_id=None, reason="no_eligible_profile")
+    # Over capacity is treated like not-ELIGIBLE, NOT like a spent model:
+    # a spent model has "serve anyway, the provider says no" as its honest
     # degrade, but a conversation a backend cannot hold has none — the
     # provider's error would be an OpenAI-shaped 400 the client cannot
     # recover from. So nothing below ever lands on an over-capacity account;
     # when no candidate fits, the gateway turns this reason into the one
     # error the client does recover from (prompt too long → compaction).
     candidates = [p for p in eligible if fits(p, fit)]
-    if not candidates and eligible:
+    if not candidates:
         return RoutingDecision(profile_id=None, reason="no_profile_fits_request")
-    staying = [p for p in candidates if not must_leave(p, now)]
-    if not staying:
-        # Degrade honestly. If every account that could serve
-        # has spent its Fable week, serving anyway gets the user the
-        # provider's own error, which is the truth; refusing locally invents
-        # one. The reason is distinct so the Dashboard can say which happened.
-        if current is not None and current.state == ProfileState.ELIGIBLE and fits(current, fit):
-            return RoutingDecision(profile_id=current.profile_id, reason="fable_limit_no_alternative")
-        if not candidates:
-            return RoutingDecision(profile_id=None, reason="no_eligible_profile")
-        candidates.sort(key=lambda p: (p.priority, _reset_sort_key(p)))
-        return RoutingDecision(profile_id=candidates[0].profile_id, reason="fable_limit_no_alternative")
+    current_usable = current is not None and any(p.profile_id == current.profile_id for p in candidates)
+    roomy = sorted((p for p in candidates if has_room(p, fit)), key=_rotation_key)
+    if not roomy:
+        # Degrade honestly. If no account that could serve has room for
+        # this model, serving anyway gets the user the provider's own error,
+        # which is the truth; refusing locally invents one. The reason is
+        # distinct so the Dashboard can say which happened.
+        if current_usable:
+            return RoutingDecision(profile_id=current.profile_id, reason="model_limit_no_alternative")
+        candidates.sort(key=_rotation_key)
+        return RoutingDecision(profile_id=candidates[0].profile_id, reason="model_limit_no_alternative")
 
-    staying.sort(key=lambda p: (p.priority, _reset_sort_key(p)))
+    substitutes = fable_spent_subscriptions(roomy, now)
+
+    def settle(p: ProfileRuntime) -> ProfileRuntime:
+        # The winner under the ordinary rules first, THEN the reservation,
+        # only ever swapping one Claude subscription for another — so the
+        # user's priority between providers and billing kinds stands.
+        if substitutes and reserves_fable(p, fit, now):
+            return substitutes[0]
+        return p
+
+    if current_usable and has_room(current, fit):
+        chosen = settle(current)
+        if chosen.profile_id == current.profile_id:
+            return RoutingDecision(profile_id=current.profile_id, reason="sticky")
+        return RoutingDecision(profile_id=chosen.profile_id, reason="model_room_handover")
+
+    chosen = settle(roomy[0])
     # Naming the reason matters: "rotated" reads as "the account ran out", and
-    # this account has not — its Fable week has and it asked to leave, or the
-    # conversation outgrew its backend's window.
+    # this account has not — its model's week has, or the conversation
+    # outgrew its backend's window.
     reason = "rotated"
-    if current is not None and current.state == ProfileState.ELIGIBLE:
-        reason = "window_handover" if not fits(current, fit) else "fable_limit_handover"
-    return RoutingDecision(profile_id=staying[0].profile_id, reason=reason)
+    if current is not None and current.state == ProfileState.ELIGIBLE and current.profile_id not in exclude:
+        reason = "window_handover" if not fits(current, fit) else "model_limit_handover"
+    return RoutingDecision(profile_id=chosen.profile_id, reason=reason)
 
 
 def choose_for_new_branch(pool: PoolSnapshot, now: datetime,
@@ -250,6 +305,10 @@ def choose_for_new_branch(pool: PoolSnapshot, now: datetime,
          one at the same priority.
       4. `_reset_sort_key` — the same last resort choose() uses.
 
+    Then the same Fable reservation choose() applies: a winner that is a
+    Claude subscription with Fable room gives a non-Fable branch to the best
+    Fable-spent Claude subscription by this same ordering.
+
     A depleted account can't be pulled in by this: candidates are ELIGIBLE
     only, so exhausted, draining and cooling-down accounts are already out.
 
@@ -275,21 +334,24 @@ def choose_for_new_branch(pool: PoolSnapshot, now: datetime,
     candidates = [p for p in eligible if fits(p, fit)]
     if not candidates:
         return RoutingDecision(profile_id=None, reason="no_profile_fits_request")
-    # Placing a new branch on an account that has asked to be left (its
-    # Fable week is spent) would simply bounce it on the next request. If
-    # every account is in that position, place it anyway and let the provider
-    # answer.
-    staying = [p for p in candidates if not must_leave(p, now)]
-    if staying:
-        candidates = staying
-    candidates.sort(key=lambda p: (
+    # Placing a new branch on an account with no room for its model would
+    # simply bounce it on the next request. If no account has room, place it
+    # anyway and let the provider answer.
+    roomy = [p for p in candidates if has_room(p, fit)] or candidates
+    roomy.sort(key=lambda p: (
         counts.get(p.profile_id, 0),
         p.priority,
         p.last_usage_percent if p.last_usage_percent is not None else 0.0,
         _reset_sort_key(p),
         p.profile_id,  # final tie-break so equal candidates order deterministically
     ))
-    return RoutingDecision(profile_id=candidates[0].profile_id, reason="branch_assigned")
+    chosen = roomy[0]
+    if reserves_fable(chosen, fit, now):
+        substitutes = fable_spent_subscriptions(roomy, now)
+        if substitutes:
+            chosen = substitutes[0]
+    return RoutingDecision(profile_id=chosen.profile_id, reason="branch_assigned")
+
 
 
 def observe(pool: PoolSnapshot, profile_id: str, observation: Observation, now: datetime) -> PoolSnapshot:
@@ -436,7 +498,7 @@ def _window_spent(percent: Optional[float], resets_at: Optional[datetime],
                   threshold: float, now: datetime) -> bool:
     """One usage window at or past the switch threshold and not yet reset. A
     reading past its own reset is stale, not spent — the same rule
-    fable_spent() applies to a model window."""
+    model_spent() applies to a model window."""
     return percent is not None and percent >= threshold and _window_running(resets_at, now)
 
 
