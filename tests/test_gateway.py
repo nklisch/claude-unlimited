@@ -2049,3 +2049,29 @@ def test_is_model_refusal_wording():
     assert refusal(400, b'{"error":{"message":"model claude-x does not exist"}}')
     assert not refusal(400, b'{"error":{"message":"model: field required"}}')
     assert not refusal(404, b'{"error":{"message":"prompt is too long"}}')
+
+
+@pytest.mark.parametrize("kind", ["oauth", "codex"])
+def test_five_hour_check_hot_toggle_and_other_provider_isolation(pool_env, kind):
+    from dataclasses import replace
+    from claude_unlimited.router import ProfileRuntime
+    profile = Profile(id="a", name="A", kind=kind, automatic=True)
+    pool = Pool(profiles=[profile])
+    gw = Gateway(transport=lambda req: fake_response(200))
+    gw._sync_snapshot(pool)
+    gw._runtime["a"] = ProfileRuntime(profile_id="a", priority=1, switch_threshold=98,
+        automatic=True, state=ProfileState.DRAINING, last_usage_percent=100,
+        resets_at=datetime.now(timezone.utc) + timedelta(hours=2))
+    pool.profiles = [replace(profile, check_five_hour_limit=False)]
+    gw._sync_snapshot(pool)
+    assert gw._runtime["a"].check_five_hour_limit is (kind != "oauth")
+    assert gw._runtime["a"].state == (ProfileState.ELIGIBLE if kind == "oauth" else ProfileState.DRAINING)
+    pool.profiles = [profile]
+    gw._sync_snapshot(pool)
+    assert gw._runtime["a"].state == ProfileState.DRAINING
+    # Turning off again cannot erase a real rejection or authentication failure.
+    pool.profiles = [replace(profile, check_five_hour_limit=False)]
+    for state in (ProfileState.COOLDOWN, ProfileState.EXHAUSTED, ProfileState.AUTH_INVALID):
+        gw._runtime["a"] = replace(gw._runtime["a"], state=state)
+        gw._sync_snapshot(pool)
+        assert gw._runtime["a"].state == state

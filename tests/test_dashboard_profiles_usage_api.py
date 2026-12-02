@@ -102,3 +102,17 @@ def test_profiles_api_last_use_is_null_for_an_unused_account(running_server):
     _, body = _get(f"{running_server}/api/profiles")
     item = body["profiles"][0]
     assert (item["last_model"], item["last_project"], item["last_used_at"], item["agents_since"]) == (None, None, None, None)
+
+
+def test_profiles_api_can_toggle_five_hour_check_per_account(running_server):
+    first = profile_repo.create_profile(name="Verified", kind="oauth", credential="test-token-first", account_uuid="u1")
+    second = profile_repo.create_profile(name="Other", kind="oauth", credential="test-token-second", account_uuid="u2")
+    request = urllib.request.Request(f"{running_server}/api/profiles/{first.id}",
+        data=json.dumps({"check_five_hour_limit": False}).encode(),
+        headers={"Content-Type": "application/json", "X-CSRF-Token": daemon._CSRF_TOKEN}, method="PATCH")
+    with urllib.request.urlopen(request, timeout=2) as response:
+        assert response.status == 200
+    _, body = _get(f"{running_server}/api/profiles")
+    profiles = {p["id"]: p for p in body["profiles"]}
+    assert profiles[first.id]["check_five_hour_limit"] is False
+    assert profiles[second.id]["check_five_hour_limit"] is True

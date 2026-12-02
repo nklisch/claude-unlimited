@@ -105,6 +105,9 @@ class Profile:
     # Separate from the primary (usually five-hour) threshold. Older config
     # files inherit their existing primary value in load_pool().
     weekly_switch_threshold: float = DEFAULT_SWITCH_THRESHOLD
+    # Claude OAuth only: verified Ultra accounts can have no five-hour cap.
+    # This ignores primary usage for rotation; actual provider rejections still apply.
+    check_five_hour_limit: bool = True
 
 
 UPDATE_MODES = ("auto_install", "auto_download", "manual")
@@ -261,6 +264,7 @@ def load_pool() -> Pool:
             priority=int(p.get("priority", 1)),
             switch_threshold=float(p.get("switch_threshold", DEFAULT_SWITCH_THRESHOLD)),
             weekly_switch_threshold=float(p.get("weekly_switch_threshold", p.get("switch_threshold", DEFAULT_SWITCH_THRESHOLD))),
+            check_five_hour_limit=p.get("check_five_hour_limit", True) is not False,
             enabled=bool(p.get("enabled", True)),
             automatic=bool(p.get("automatic", False)),
             default_model=p.get("default_model"),

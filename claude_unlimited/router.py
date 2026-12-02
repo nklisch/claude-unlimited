@@ -61,6 +61,8 @@ class ProfileRuntime:
     # Per-model weekly windows (e.g. Fable), from usage reads only. The Fable
     # one drives fable_spent(); the rest are display-only.
     model_usage: tuple = ()
+    # Available manual usage-reset grants (`cedar_ember.grants`), display-only.
+    limit_resets: tuple = ()
     # Prepaid credits a codex backend reported (issue #6). None = never seen
     # (any non-codex Profile, or one whose backend says nothing about them),
     # which is NOT the same as a reported balance of zero.
@@ -93,6 +95,8 @@ class ProfileRuntime:
     # retry_after_seconds.
     consecutive_unretryable_failures: int = 0
     weekly_switch_threshold: float = 98.0
+    check_five_hour_limit: bool = True
+    kind: str = "oauth"
 
 
 @dataclass
@@ -124,6 +128,7 @@ class RequestFit:
     same account serves every smaller conversation."""
     estimated_tokens: int = 0
     over_capacity: frozenset = frozenset()
+    bucket: Optional[str] = None
 
 
 def fits(p: ProfileRuntime, fit: Optional[RequestFit]) -> bool:
@@ -180,6 +185,44 @@ def must_leave(p: ProfileRuntime, now: datetime) -> bool:
     return bool(p.leave_on_fable_limit) and fable_spent(p, now)
 
 
+def _same_bucket(a: Optional[str], b: Optional[str]) -> bool:
+    return isinstance(a, str) and isinstance(b, str) and a.strip().lower() == b.strip().lower()
+
+
+def model_reset_at(p: ProfileRuntime, fit: Optional[RequestFit], now: datetime) -> Optional[datetime]:
+    """The future reset timestamp governing THIS request on a Claude OAuth
+    account: the requested model family's own weekly window reset when present
+    and still in the future (e.g. Fable), else the account's overall weekly
+    reset (`resets_at_7d`) when still in the future. None for non-oauth
+    accounts or when no future weekly/model reset is known."""
+    if p.kind != "oauth":
+        return None
+    if fit is not None and fit.bucket:
+        for window in p.model_usage:
+            if _same_bucket(getattr(window, "name", None), fit.bucket):
+                resets_at = getattr(window, "resets_at", None)
+                if resets_at is not None and resets_at > now:
+                    return resets_at
+    if p.resets_at_7d is not None and p.resets_at_7d > now:
+        return p.resets_at_7d
+    return None
+
+
+def _model_reset_sort_key(p: ProfileRuntime, fit: Optional[RequestFit], now: datetime) -> tuple:
+    reset_at = model_reset_at(p, fit, now)
+    return (0, reset_at) if reset_at is not None else (1, None)
+
+
+def rotation_key(p: ProfileRuntime, fit: Optional[RequestFit], now: datetime,
+                 oauth_band: Optional[int] = None) -> tuple:
+    """Rotation ordering key. Among Claude subscriptions (`kind == "oauth"`),
+    soonest reset time left for the requested model always comes first, with
+    manual `priority` only breaking ties; non-oauth accounts (api, codex) keep
+    their own priority band."""
+    band = oauth_band if (p.kind == "oauth" and oauth_band is not None) else p.priority
+    return (band, _model_reset_sort_key(p, fit, now), p.priority, _reset_sort_key(p))
+
+
 def choose(pool: PoolSnapshot, now: datetime, fit: Optional[RequestFit] = None) -> RoutingDecision:
     current = _find(pool, pool.current_profile_id)
     if current is not None and current.state == ProfileState.ELIGIBLE \
@@ -201,6 +244,7 @@ def choose(pool: PoolSnapshot, now: datetime, fit: Optional[RequestFit] = None) 
     candidates = [p for p in eligible if fits(p, fit)]
     if not candidates and eligible:
         return RoutingDecision(profile_id=None, reason="no_profile_fits_request")
+    oauth_band = min((p.priority for p in candidates if p.kind == "oauth"), default=None)
     staying = [p for p in candidates if not must_leave(p, now)]
     if not staying:
         # Degrade honestly. If every account that could serve
@@ -211,10 +255,10 @@ def choose(pool: PoolSnapshot, now: datetime, fit: Optional[RequestFit] = None) 
             return RoutingDecision(profile_id=current.profile_id, reason="fable_limit_no_alternative")
         if not candidates:
             return RoutingDecision(profile_id=None, reason="no_eligible_profile")
-        candidates.sort(key=lambda p: (p.priority, _reset_sort_key(p)))
+        candidates.sort(key=lambda p: rotation_key(p, fit, now, oauth_band))
         return RoutingDecision(profile_id=candidates[0].profile_id, reason="fable_limit_no_alternative")
 
-    staying.sort(key=lambda p: (p.priority, _reset_sort_key(p)))
+    staying.sort(key=lambda p: rotation_key(p, fit, now, oauth_band))
     # Naming the reason matters: "rotated" reads as "the account ran out", and
     # this account has not — its Fable week has and it asked to leave, or the
     # conversation outgrew its backend's window.
@@ -282,10 +326,13 @@ def choose_for_new_branch(pool: PoolSnapshot, now: datetime,
     staying = [p for p in candidates if not must_leave(p, now)]
     if staying:
         candidates = staying
+    oauth_band = min((p.priority for p in candidates if p.kind == "oauth"), default=None)
     candidates.sort(key=lambda p: (
         counts.get(p.profile_id, 0),
+        oauth_band if (p.kind == "oauth" and oauth_band is not None) else p.priority,
+        _model_reset_sort_key(p, fit, now),
         p.priority,
-        p.last_usage_percent if p.last_usage_percent is not None else 0.0,
+        p.last_usage_percent if p.check_five_hour_limit and p.last_usage_percent is not None else 0.0,
         _reset_sort_key(p),
         p.profile_id,  # final tie-break so equal candidates order deterministically
     ))
@@ -308,6 +355,11 @@ def observe(pool: PoolSnapshot, profile_id: str, observation: Observation, now: 
 
 def _apply(p: ProfileRuntime, observation: Observation, now: datetime) -> ProfileRuntime:
     if isinstance(observation, UsageSnapshot):
+        percent, resets_at = observation.percent, observation.resets_at
+        window_label = observation.window_label
+        if (percent is None and p.last_usage_percent is not None
+                and _window_running(p.resets_at, now)):
+            percent, resets_at, window_label = p.last_usage_percent, p.resets_at, p.window_label
         percent_7d, resets_at_7d = observation.percent_7d, observation.resets_at_7d
         window_label_7d = observation.window_label_7d
         if (percent_7d is None and p.last_usage_percent_7d is not None
@@ -324,13 +376,30 @@ def _apply(p: ProfileRuntime, observation: Observation, now: datetime) -> Profil
         # A real response carries no per-model windows (model_windows None):
         # keep the last usage read's, or every request would erase them.
         model_usage = p.model_usage if observation.model_windows is None else tuple(observation.model_windows)
-        updated = _replace(p, last_usage_percent=observation.percent, resets_at=observation.resets_at,
+        limit_resets = p.limit_resets if observation.limit_resets is None else tuple(observation.limit_resets)
+        # A read-only usage endpoint poll reports quota numbers, NOT that
+        # inference works: keep an active cooldown and its failure streak
+        # intact until the cooldown expires (still transitioning to DRAINING
+        # if a usage window is spent).
+        keep_cooldown = (
+            observation.from_usage_endpoint
+            and p.state == ProfileState.COOLDOWN
+            and p.cooldown_until is not None
+            and now < p.cooldown_until
+        )
+        updated = _replace(p, last_usage_percent=percent, resets_at=resets_at,
                             last_usage_percent_7d=percent_7d, resets_at_7d=resets_at_7d,
-                            window_label=observation.window_label, window_label_7d=window_label_7d,
+                            window_label=window_label, window_label_7d=window_label_7d,
                             model_usage=model_usage,
-                            consecutive_unretryable_failures=0)  # a success: this Profile works again
+                            limit_resets=limit_resets,
+                            consecutive_unretryable_failures=(
+                                p.consecutive_unretryable_failures if keep_cooldown else 0
+                            ))
         # Each window has its own threshold; the credit exception applies to either.
-        return _replace(updated, state=usage_state(updated, now))
+        next_state = usage_state(updated, now)
+        if keep_cooldown and next_state == ProfileState.ELIGIBLE:
+            next_state = ProfileState.COOLDOWN
+        return _replace(updated, state=next_state)
 
     if isinstance(observation, QuotaExhausted):
         # The rejection is recorded on the window that was rejected, so what
@@ -443,7 +512,7 @@ def _window_spent(percent: Optional[float], resets_at: Optional[datetime],
 def primary_spent(p: ProfileRuntime, now: datetime, threshold: Optional[float] = None) -> bool:
     """Whether the first (five-hour) usage window is at or past the threshold
     and still running."""
-    return _window_spent(p.last_usage_percent, p.resets_at,
+    return p.check_five_hour_limit and _window_spent(p.last_usage_percent, p.resets_at,
                          p.switch_threshold if threshold is None else threshold, now)
 
 
@@ -520,7 +589,7 @@ def _reset_sort_key(p: ProfileRuntime) -> tuple:
     # Profiles with a known, sooner reset are preferred (spend the one that's
     # about to refill anyway); profiles with no reset info sort last within
     # their priority band, not first.
-    return (0, p.resets_at) if p.resets_at is not None else (1, None)
+    return (0, p.resets_at) if p.check_five_hour_limit and p.resets_at is not None else (1, None)
 
 
 def _next_unretryable_streak(p: ProfileRuntime, retry_after_seconds: Optional[float]) -> int:

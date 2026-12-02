@@ -58,8 +58,7 @@ def test_codex_usage_becomes_the_same_snapshot_a_real_response_gives():
     assert headers["x-codex-plan-type"] == "plus"
 
 
-@pytest.mark.parametrize("body", [None, [], {}, {"five_hour": None}, {"five_hour": {"utilization": "46"}},
-                                  {"seven_day": {"utilization": 10.0}}])
+@pytest.mark.parametrize("body", [None, [], {}, {"five_hour": None}, {"five_hour": {"utilization": "46"}}])
 def test_unreadable_anthropic_shapes_yield_nothing(body):
     assert usage_probe.anthropic_usage_headers(body) is None
 

@@ -50,10 +50,25 @@ claude-unlimited.service` still leaves it stopped.
 
 ## Changes carried by the fork
 
+- The Claude Code launcher leaves native model aliases and picker labels
+  alone for Claude-only sessions. In Codex-capable sessions, picker versions
+  and backing-model labels come from the dashboard's live parity list, using
+  the newest saved version of each family. An unset parity list follows
+  catalog refreshes automatically; explicit saved rows remain pins. Offline
+  launches derive the same labels from cached/package data and saved settings,
+  with no second table of model versions in the launcher. The bundled offline
+  catalog includes Fable 5.2 and its own pricing rather than older Fable rates.
+  Model ID, context window and rates follow the
+  [Fable 5.2 model reference](https://platform.claude.com/docs/en/models/fable-5-2/overview).
 - Quota routing preserves weekly exhaustion independently of the five-hour
   window. Each profile has separate five-hour and weekly switch thresholds;
   new profiles default to 98% for both. Older configurations inherit their
   existing threshold for the weekly setting.
+- Claude subscription profiles have a **Check five-hour limit** switch in
+  their dashboard account details. It defaults to on; turn it off for verified
+  Ultra accounts without a five-hour cap. Weekly and model limits, actual
+  provider rejections, and read-only usage polling still apply. The setting
+  takes effect on the next runtime sync and survives export/import.
 - Enabled subscription accounts' usage is polled about every five minutes,
   including while idle or handling requests, using read-only endpoints. The
   polling clock survives restarts, requests are staggered, and provider and
@@ -87,6 +102,8 @@ API_TIMEOUT_MS=900000 claude-unlimited code
 Pointing ordinary `claude` sessions at the pool through Claude Code's own
 settings remains a per-machine choice. The installer does not overwrite
 `~/.claude/settings.json` or include anyone's local settings.
+Use a native alias such as `"model": "opus"` for the session default so it
+follows Claude Code's current Opus release. Explicit version ids remain pins.
 
 ## Credentials and moving machines
 

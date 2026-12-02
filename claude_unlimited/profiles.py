@@ -130,7 +130,7 @@ def _validate_field_types(**changes) -> None:
     _num("token_threshold", kind=int, minimum=0, allow_none=True)
     _num("monthly_budget_cap", kind=(int, float), minimum=0, allow_none=True)
 
-    for key in ("enabled", "automatic", "forced_for_subagents", "leave_on_fable_limit"):
+    for key in ("enabled", "automatic", "forced_for_subagents", "leave_on_fable_limit", "check_five_hour_limit"):
         if key in changes and not isinstance(changes[key], bool):
             raise ValidationError(f"{key} must be true or false.")
 
@@ -246,6 +246,7 @@ def create_profile(
     forced_for_subagents: bool = False,
     leave_on_fable_limit: bool = False,
     credential_already_encoded: bool = False,
+    check_five_hour_limit: bool = True,
     weekly_switch_threshold: Optional[float] = None,
 ) -> Profile:
     _validate(name, kind, base_url, auth_mode, tag_color)
@@ -257,6 +258,7 @@ def create_profile(
     # legitimate here and means "compute the next free slot" just below.
     _validate_field_types(
         switch_threshold=switch_threshold, token_threshold=token_threshold,
+        check_five_hour_limit=check_five_hour_limit,
         weekly_switch_threshold=weekly_switch_threshold,
         monthly_budget_cap=monthly_budget_cap, automatic=automatic,
         default_model=default_model, force_model=force_model, tag_color=tag_color, plan=plan,
@@ -290,6 +292,7 @@ def create_profile(
         auth_mode=auth_mode,
         priority=priority,
         switch_threshold=switch_threshold,
+        check_five_hour_limit=check_five_hour_limit,
         weekly_switch_threshold=weekly_switch_threshold,
         automatic=automatic,
         default_model=default_model,
@@ -425,7 +428,7 @@ def _record_released_forced_subagents(released: list[Profile], claimant: Profile
 
 def update_profile(profile_id: str, **changes) -> Profile:
     allowed = {
-        "name", "priority", "switch_threshold", "weekly_switch_threshold", "enabled", "automatic",
+        "name", "priority", "switch_threshold", "weekly_switch_threshold", "check_five_hour_limit", "enabled", "automatic",
         "default_model", "force_model", "monthly_budget_cap", "token_threshold", "tag_color", "base_url", "auth_mode", "plan",
         "claude_config_dir", "codex_home", "codex_model", "codex_reasoning_effort",
         "forced_for_subagents", "leave_on_fable_limit",

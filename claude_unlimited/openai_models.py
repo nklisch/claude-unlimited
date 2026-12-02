@@ -246,12 +246,10 @@ def _curated_fallback(requested_claude_model: Optional[str],
 
 def default_parity_rows(catalogue: Optional[Catalogue] = None) -> list[dict]:
     """The parity list a fresh install (or a Reset) starts from: one row per
-    family in _DEFAULT_FAMILIES, each the highest-ranked model of that family
-    with its curated Codex target. With the vendored catalogue this is exactly
-    claude-fable-5-1 / claude-opus-5-5 / claude-sonnet-5 / claude-haiku-4-5 —
-    the same ids cli.py's _MODEL_TIER_IDS use, so the /model picker relabels
-    the native tiers instead of duplicating them. No catalogue -> one
-    _MODEL_MAP literal per family (the newest listed)."""
+    family in _DEFAULT_FAMILIES, each the newest model of that family with
+    its curated Codex target. The launcher uses these family heads for its
+    picker labels. No catalogue -> one _MODEL_MAP literal per family (the
+    newest listed)."""
     cat = _catalogue_or_current(catalogue)
     rows: list[dict] = []
     if cat is not None and cat.anthropic:
@@ -264,7 +262,8 @@ def default_parity_rows(catalogue: Optional[Catalogue] = None) -> list[dict]:
             # above the flagship, which would otherwise seed Sonnet 4.6 instead
             # of Sonnet 5. Ties keep catalogue (cost-desc) order via max()'s
             # first-max rule.
-            head = max(members, key=lambda m: model_catalogue._version_of(m.id)).id
+            head = max(members, key=lambda m: tuple(
+                int(part) for part in re.findall(r"\d+", base_id(m.id)))).id
             target = _curated_fallback(head, cat)
             rows.append({"claude_model": head, "model": target.model,
                          "effort": target.reasoning_effort, "claude_effort": None})
@@ -636,8 +635,8 @@ def advertised_models(parity=None,
         backing = _openai_label(row["model"], cat)
         applied = apply_claude_effort(claude_id, row.get("claude_effort"))
         lead = f"{claude_label} (effort {applied})" if applied else claude_label
-        # `<claude> | <openai> · <codex effort>` — codex effort stays the LAST
-        # ` · ` segment so cli.py's _fetch_parity_labels keeps parsing it out.
+        # Keep Codex effort last so offline picker labels can split it from
+        # the model names.
         out.append((claude_id, f"{lead} | {backing} · {row['effort']}"))
     return out
 

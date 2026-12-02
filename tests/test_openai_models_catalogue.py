@@ -315,6 +315,17 @@ def test_default_rows_pick_the_newest_version_of_each_family_not_the_priciest():
     assert "claude-sonnet-4-6" not in heads  # not the prilier older one
 
 
+def test_default_family_head_compares_version_parts_instead_of_decimals():
+    from claude_unlimited.openai_models import default_parity_rows
+    cat = make_catalogue(extra={
+        "claude-fable-5-9": entry("anthropic", 5e-05),
+        "claude-fable-5-10": entry("anthropic", 4e-05),
+    })
+    heads = [row["claude_model"] for row in default_parity_rows(cat)]
+    assert "claude-fable-5-10" in heads
+    assert "claude-fable-5-9" not in heads
+
+
 def test_unmapped_reports_a_family_with_no_saved_row():
     cat = make_catalogue()
     # Defaults cover fable/opus/sonnet/haiku, so only the families the

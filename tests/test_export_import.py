@@ -298,3 +298,20 @@ def test_leave_on_fable_limit_survives_an_export_import_round_trip(env):
     ei.apply_import(ei.import_bundle(bundle, passphrase="hunter22"), import_profiles=True,
                     import_settings=False, conflict_strategy="use_imported")
     assert {p.name: p.leave_on_fable_limit for p in profile_repo.list_profiles()} == {"Leaver": True, "Stayer": False}
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_five_hour_check_export_import_preserves_opt_out(env, existing):
+    from claude_unlimited.config import Pool, save_pool
+    p = profile_repo.create_profile(name="Verified", kind="oauth", credential="test-token-long",
+                                   account_uuid="u1", check_five_hour_limit=False)
+    bundle = ei.build_export_bundle(include_profiles=True, include_settings=False, include_activity=False,
+                                   passphrase="test-passphrase")
+    parsed = ei.import_bundle(bundle, passphrase="test-passphrase")
+    assert parsed.profiles[0]["check_five_hour_limit"] is False
+    if existing:
+        profile_repo.update_profile(p.id, check_five_hour_limit=True)
+    else:
+        save_pool(Pool(profiles=[]))
+    ei.apply_import(parsed, import_profiles=True, import_settings=False, conflict_strategy="use_imported")
+    assert load_pool().profiles[0].check_five_hour_limit is False

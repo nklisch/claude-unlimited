@@ -78,6 +78,7 @@ class ExportedProfile:
     # "Leave when Fable is spent". Same reason for the default.
     leave_on_fable_limit: bool = False
     weekly_switch_threshold: float = 98.0
+    check_five_hour_limit: bool = True
 
 
 def build_export_bundle(
@@ -103,6 +104,7 @@ def build_export_bundle(
             exported.append(asdict(ExportedProfile(
                 name=p.name, kind=p.kind, base_url=p.base_url, auth_mode=p.auth_mode,
                 priority=p.priority, switch_threshold=p.switch_threshold, enabled=p.enabled,
+                check_five_hour_limit=p.check_five_hour_limit,
                 weekly_switch_threshold=p.weekly_switch_threshold,
                 automatic=p.automatic, default_model=p.default_model, force_model=p.force_model,
                 monthly_budget_cap=p.monthly_budget_cap,
@@ -215,7 +217,8 @@ def apply_import(
                     continue
                 weekly_threshold = item.get("weekly_switch_threshold", item.get("switch_threshold", 98.0))
                 try:
-                    _validate_field_types(weekly_switch_threshold=weekly_threshold)
+                    _validate_field_types(weekly_switch_threshold=weekly_threshold,
+                                          check_five_hour_limit=item.get("check_five_hour_limit", True))
                 except ValidationError as exc:
                     raise ExportImportError(str(exc)) from exc
                 if existing is not None:
@@ -228,6 +231,7 @@ def apply_import(
                         auth_mode=item.get("auth_mode", "api_key"), priority=item.get("priority", 1),
                         switch_threshold=item.get("switch_threshold", 98.0), enabled=item.get("enabled", True),
                         weekly_switch_threshold=weekly_threshold,
+                        check_five_hour_limit=item.get("check_five_hour_limit", True),
                         automatic=item.get("automatic", True), default_model=item.get("default_model"),
                         force_model=item.get("force_model"),
                         monthly_budget_cap=item.get("monthly_budget_cap"), token_threshold=item.get("token_threshold"),
@@ -247,6 +251,7 @@ def apply_import(
                     auth_mode=item.get("auth_mode", "api_key"), priority=item.get("priority", 1),
                     switch_threshold=item.get("switch_threshold", 98.0), enabled=item.get("enabled", True),
                     weekly_switch_threshold=weekly_threshold,
+                    check_five_hour_limit=item.get("check_five_hour_limit", True),
                     automatic=item.get("automatic", True), default_model=item.get("default_model"),
                         force_model=item.get("force_model"),
                     monthly_budget_cap=item.get("monthly_budget_cap"), token_threshold=item.get("token_threshold"),

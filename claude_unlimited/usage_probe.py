@@ -30,10 +30,12 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -42,12 +44,19 @@ from typing import Callable, Optional
 
 from . import config
 
-ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+ANTHROPIC_USAGE_URL = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
+ANTHROPIC_LIMIT_RESET_URL_TEMPLATE = "https://api.anthropic.com/api/organizations/{org_uuid}/reset_rate_limits"
 ANTHROPIC_OAUTH_BETA = "oauth-2025-04-20"
 # The client string this read is sent with. Upstream-watch item: if these reads
 # start failing after a Claude Code release, re-check it against the release.
-CLAUDE_CODE_USER_AGENT = "claude-cli/2.1.272 (external, cli)"
+CLAUDE_CODE_USER_AGENT = "claude-cli/2.1.332 (external, cli)"
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+LIMIT_RESET_TIMEOUT_SECONDS = 25.0
+LIMIT_RESET_PROGRAM_DEFAULT = "cedar_ember"
+
+_GRANT_ID_RE = re.compile(r"^[a-z0-9_-]{1,40}$")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_ORG_UUID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 PROVIDER_ANTHROPIC = "anthropic"
 PROVIDER_OPENAI = "openai"
@@ -92,6 +101,22 @@ class ProbeResult:
     # Per-model windows. Headers cannot express these, so they ride beside
     # them. None when the source has none.
     model_windows: Optional[tuple] = None
+    # Available manual usage-reset grants (`cedar_ember.grants`), or None when
+    # the response did not include a `cedar_ember` block.
+    limit_resets: Optional[tuple] = None
+
+
+@dataclass(frozen=True)
+class LimitResetResult:
+    ok: bool
+    status: Optional[int]
+    result: str
+    reason: Optional[str] = None
+    resets_left: Optional[int] = None
+    cleared: tuple[str, ...] = ()
+    weekly_resets_at: Optional[str] = None
+    cooldown_until: Optional[str] = None
+    message: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -162,7 +187,138 @@ def fetch_anthropic_usage(access_token: str) -> ProbeResult:
     if status != 200:
         return ProbeResult(status=status, retry_after=retry_after)
     return ProbeResult(status=200, headers=anthropic_usage_headers(body),
-                       model_windows=anthropic_model_windows(body))
+                       model_windows=anthropic_model_windows(body),
+                       limit_resets=anthropic_limit_resets(body))
+
+
+def _post_json(url: str, payload: dict, headers: dict, *,
+               timeout: float = LIMIT_RESET_TIMEOUT_SECONDS) -> tuple[Optional[int], Optional[object], Optional[str]]:
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with _urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+            status = response.status
+    except urllib.error.HTTPError as exc:
+        body = None
+        detail = None
+        try:
+            raw = exc.read()
+            if raw:
+                try:
+                    body = json.loads(raw)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    detail = raw.decode("utf-8", errors="replace").strip()[:300]
+        except Exception:
+            pass
+        return exc.code, body, detail
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return None, None, str(exc)
+    try:
+        return status, json.loads(raw), None
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return status, None, None
+
+
+def apply_anthropic_limit_reset(
+    access_token: str,
+    *,
+    org_uuid: str,
+    grant_id: str,
+    program: str = LIMIT_RESET_PROGRAM_DEFAULT,
+    request_id: Optional[str] = None,
+) -> LimitResetResult:
+    """Explicitly claim one manual usage-reset grant (`cedar_ember`) via
+    Anthropic's `/api/organizations/{org_uuid}/reset_rate_limits` endpoint.
+
+    Never called automatically — only in response to an explicit, confirmed
+    user action. Uses `_urlopen` as its single network seam so tests stay
+    strictly offline."""
+    if not isinstance(org_uuid, str) or not _ORG_UUID_RE.match(org_uuid):
+        raise ValueError("Invalid organization UUID.")
+    if not isinstance(grant_id, str) or not _GRANT_ID_RE.match(grant_id):
+        raise ValueError("Invalid grant_id.")
+    if not isinstance(program, str) or not _GRANT_ID_RE.match(program):
+        raise ValueError("Invalid reset program.")
+    rid = uuid.uuid4().hex if request_id is None else request_id
+    if not isinstance(rid, str) or not _REQUEST_ID_RE.match(rid):
+        raise ValueError("Invalid request_id.")
+
+    url = ANTHROPIC_LIMIT_RESET_URL_TEMPLATE.format(org_uuid=org_uuid)
+    status, body, detail = _post_json(
+        url,
+        {"program": program, "grant_id": grant_id, "request_id": rid},
+        {
+            "Authorization": f"Bearer {access_token}",
+            "anthropic-beta": ANTHROPIC_OAUTH_BETA,
+            "anthropic-version": "2023-06-01",
+            "User-Agent": CLAUDE_CODE_USER_AGENT,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        timeout=LIMIT_RESET_TIMEOUT_SECONDS,
+    )
+    if status is None:
+        return LimitResetResult(
+            ok=False,
+            status=None,
+            result="error",
+            message=detail or "Could not reach Anthropic to apply the reset.",
+        )
+    if status == 429:
+        return LimitResetResult(
+            ok=False,
+            status=429,
+            result="rate_limited",
+            message="Anthropic rate-limited the reset request. Try again in a moment.",
+        )
+    if status in (401, 403):
+        err_msg = None
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict) and isinstance(err.get("message"), str):
+                err_msg = err["message"]
+        return LimitResetResult(
+            ok=False,
+            status=status,
+            result="auth_error",
+            message=err_msg or detail or f"Anthropic rejected the reset request (HTTP {status}).",
+        )
+    if not isinstance(body, dict) or not isinstance(body.get("result"), str):
+        err_msg = None
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict) and isinstance(err.get("message"), str):
+                err_msg = err["message"]
+        return LimitResetResult(
+            ok=False,
+            status=status,
+            result="error",
+            message=err_msg or detail or f"Unexpected response from Anthropic (HTTP {status}).",
+        )
+
+    result_word = body["result"].strip() or "error"
+    raw_reason = body.get("reason")
+    reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
+    resets_left = _nonneg_int(body.get("resets_left"))
+    raw_cleared = body.get("cleared")
+    cleared = tuple(
+        item.strip() for item in raw_cleared
+        if isinstance(item, str) and item.strip()
+    ) if isinstance(raw_cleared, list) else ()
+    weekly_resets_at = body.get("weekly_resets_at") if isinstance(body.get("weekly_resets_at"), str) else None
+    cooldown_until = body.get("cooldown_until") if isinstance(body.get("cooldown_until"), str) else None
+
+    return LimitResetResult(
+        ok=(result_word == "reset"),
+        status=status,
+        result=result_word,
+        reason=reason,
+        resets_left=resets_left,
+        cleared=cleared,
+        weekly_resets_at=weekly_resets_at,
+        cooldown_until=cooldown_until,
+    )
 
 
 def fetch_codex_usage(credential) -> ProbeResult:
@@ -191,8 +347,8 @@ def anthropic_usage_headers(body) -> Optional[dict]:
     exactly the pipeline a real response does. The endpoint reports
     utilization as a percentage (46.0 means 46%); the headers carry 0-1.
     Current limits[] account rows take precedence over legacy window fields.
-    None when the 5-hour account window is unreadable: the existing classifier
-    needs it to accept a snapshot, so never invent zero usage for it."""
+    None when neither account window is readable; an absent window is never
+    reported as zero usage."""
     if not isinstance(body, dict):
         return None
     headers: dict = {}
@@ -215,7 +371,7 @@ def anthropic_usage_headers(body) -> Optional[dict]:
         reset = _epoch_or_iso(resets_at) if isinstance(resets_at, str) else None
         if reset is not None:
             headers[f"anthropic-ratelimit-unified-{prefix}-reset"] = str(int(reset.timestamp()))
-    return headers if "anthropic-ratelimit-unified-5h-utilization" in headers else None
+    return headers or None
 
 
 def anthropic_model_windows(body) -> tuple:
@@ -256,6 +412,69 @@ def anthropic_model_windows(body) -> tuple:
         windows.append(ModelWindow(name=name, percent=round(percent, 2), resets_at=resets_at,
                                    active=row.get("is_active") is True))
     return tuple(windows)
+
+
+def _nonneg_int(value) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+def anthropic_limit_resets(body) -> Optional[tuple]:
+    """`cedar_ember.grants[]` from `/api/oauth/usage?cedar_ember=1` ->
+    tuple[LimitResetGrant, ...].
+
+    Returns None when the response did not include a `cedar_ember` key at all
+    (so an older/partial payload does not wipe previously known grants), and
+    `()` when `cedar_ember` is present with `eligible: false` or no remaining
+    grants. Any new grant `type`, `label`, `clears` window name, or
+    `unavailable_reason` is preserved verbatim so future reset kinds appear in
+    the UI automatically."""
+    from .observation import LimitResetGrant
+
+    if not isinstance(body, dict) or "cedar_ember" not in body:
+        return None
+    block = body.get("cedar_ember")
+    if not isinstance(block, dict) or block.get("eligible") is False:
+        return ()
+    raw_grants = block.get("grants")
+    if not isinstance(raw_grants, list):
+        return ()
+    grants = []
+    for row in raw_grants:
+        if not isinstance(row, dict):
+            continue
+        left = _nonneg_int(row.get("resets_left"))
+        if left is None or left <= 0:
+            continue
+        total = _nonneg_int(row.get("resets_total"))
+        gid = row.get("id") if isinstance(row.get("id"), str) else ""
+        label = row.get("label").strip() if isinstance(row.get("label"), str) else ""
+        raw_kind = row.get("type")
+        kind = raw_kind.strip() if isinstance(raw_kind, str) and raw_kind.strip() else None
+        raw_clears = row.get("clears")
+        clears = tuple(
+            item.strip() for item in raw_clears
+            if isinstance(item, str) and item.strip()
+        ) if isinstance(raw_clears, list) else ()
+        raw_reason = row.get("unavailable_reason")
+        reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
+        grants.append(LimitResetGrant(
+            id=gid.strip(),
+            label=label,
+            kind=kind,
+            resets_left=left,
+            resets_total=total,
+            clears=clears,
+            starts_at=_epoch_or_iso(row.get("starts_at")),
+            ends_at=_epoch_or_iso(row.get("ends_at")),
+            paused=row.get("paused") is True,
+            usable_now=row.get("usable_now") is True,
+            use_requires_limit=row.get("use_requires_limit") is not False,
+            gives_back_weekly=row.get("gives_back_weekly") is True,
+            unavailable_reason=reason,
+        ))
+    return tuple(grants)
 
 
 def codex_model_windows(body) -> tuple:
