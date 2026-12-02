@@ -415,11 +415,16 @@ The dashboard URL stays in Claude Code's status line while you work.
 
 ### What rotation actually does
 
-1. Requests go to the enabled account with the **lowest priority number**.
+1. Requests go to the enabled account first in the rotation order: your **priority
+   order**, except that among Claude subscriptions the one whose limit **resets soonest**
+   for the model you asked for goes first (that model's own weekly window, such as Fable's,
+   else the account's weekly window), so allowance that is about to refill anyway is spent
+   first. Priority breaks ties between subscriptions; API keys and ChatGPT accounts keep
+   their place in your priority order.
 2. It stays on that account — *sticky* — until either its **5-hour switch threshold**
    or its **weekly switch threshold** is reached (default 98% each), or it hits a real quota limit.
-3. The next account takes over **on the next request**. Your session continues
-   uninterrupted; nothing is lost and nothing is restarted.
+3. The next account in that order takes over **on the next request**. Your session
+   continues uninterrupted; nothing is lost and nothing is restarted.
 4. When a quota window resets, that account rejoins the rotation automatically.
 
 Open an account's details in **Profiles** to set the two percentages independently.
@@ -429,6 +434,11 @@ account's total reported usage, shared by all sessions. Crossing either stops
 automatic routing to that account; resetting the 5-hour window does not reopen
 it while the weekly threshold is still reached. Explicit account pins and Take
 over retain their existing override behavior.
+
+A Claude subscription's details also have **Check five-hour limit**, on by default. Turn it
+off for an account that has no five-hour cap: its five-hour window then no longer moves work
+off it or orders it, while its weekly and per-model limits, and the provider's own refusals,
+still do.
 
 The saved fields are `switch_threshold` (primary window) and
 `weekly_switch_threshold` (weekly window). Older config files and exports that
@@ -589,7 +599,7 @@ separately.
 **`code --distribute`** balances the session across your pool. Each new agent — the main
 agent when the session starts, and each subagent when it's spawned — goes to the account
 with the **fewest agents already working on it**, counted across all your sessions (ties go
-to your priority order, then to the least-used account). It then *stays* there, so it keeps
+to the rotation order above, then to the least-used account). It then *stays* there, so it keeps
 its own prompt cache warm instead of paying a cache miss on every rotation.
 
 > **Balancing happens only when an agent starts — never mid-session.** An agent moves only

@@ -64,6 +64,13 @@ claude-unlimited.service` still leaves it stopped.
   window. Each profile has separate five-hour and weekly switch thresholds;
   new profiles default to 98% for both. Older configurations inherit their
   existing threshold for the weekly setting.
+- When rotation picks the next account, Claude subscriptions share one
+  priority band and the one whose limit for the requested model resets
+  soonest goes first: that model's own weekly window (Fable, for example),
+  else the account's weekly window. Manual priority only breaks ties among
+  subscriptions; API keys and Codex accounts keep their own priority. The
+  current account stays sticky until its threshold or a real limit, so the
+  order only decides where work goes next.
 - Claude subscription profiles have a **Check five-hour limit** switch in
   their dashboard account details. It defaults to on; turn it off for verified
   Ultra accounts without a five-hour cap. Weekly and model limits, actual
@@ -93,10 +100,30 @@ claude-unlimited.service` still leaves it stopped.
   break ordinary requests. See the storage policy below.
 - Each model goes to an account whose usage readback has room for it. When an
   account's own weekly limit for one model is spent, only that model's
-  requests move. Other models prefer a Claude account that has already spent
-  its Fable week, so accounts with Fable left keep their shared windows for
-  Fable. This replaces the "leave this profile when its Fable limit is spent"
-  switches.
+  requests move, on a sticky lane of their own. Other models prefer a Claude
+  account that has already spent its Fable week, so accounts with Fable left
+  keep their shared windows for Fable. Room is checked before the reset-first
+  order and this Fable preference after it, so non-Fable work moves to the
+  Fable-spent subscription whose reset comes soonest. A profile's menu has
+  **Take over Fable** and **Take over other models**; a pinned session and
+  Forced in subagents keep the account they named and get the provider's own
+  limit error. This replaces the "leave this profile when its Fable limit is
+  spent" switches.
+- An HTTP 403 that is not an expired credential (an ended subscription or a
+  revoked permission) cools that account down with escalating backoff and the
+  request fails over to another account; the 403 is relayed only when no
+  other account can take it. An HTTP error never moves the rotation pointer
+  or a model lane onto the failing account.
+- Usage reads accept a reading with only the weekly window, and also read the
+  manual usage-reset grants an account holds. The dashboard shows the grants
+  and applies one only after an explicit confirmation, then re-reads that
+  account's usage.
+- Proxy memory is bounded: a request body is parsed at most once and
+  re-serialised at most once, only when changed, and released before the
+  response streams; HTTP worker threads are pooled; on Linux the glibc
+  allocator is capped and trimmed so large concurrent turns do not leave
+  multi-gigabyte heaps behind; streaming capture buffers, usage-history
+  aggregates and Codex reasoning state are bounded.
 
 Use `claude-unlimited code` (or `cu code`) to launch Claude Code through the
 pool. For the same 15-minute client timeout as the upstream socket timeout:
@@ -134,11 +161,7 @@ Merge upstream deliberately and retain the fork's installer/updater source,
 storage policy, quota handling, and reliability changes. Do not replace the
 installed package from upstream when refreshing the fork.
 
-The initial fork imports code already used in the owner's Linux installation.
-The source and installation wiring were reviewed; no tests, syntax checks,
-provider probes, or fresh installation were run for this import, at the
-owner's request. macOS and Windows have not been exercised for these changes.
-Existing upstream tests are retained, but importing the changes does not
-establish that the suite passes. Some inherited usage-polling tests still
-reference the previous polling interface; reconcile those before using the
-test-gated release workflow.
+The test suite (`python -m pytest tests/`) passes on Linux and describes the
+fork's behaviour, including the inherited tests for usage polling, credential
+storage, the request body cap and network-failure answers. macOS and Windows
+have not been exercised for the fork's changes.

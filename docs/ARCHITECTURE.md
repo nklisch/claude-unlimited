@@ -94,16 +94,43 @@ kind is not verified on the others — this is the project's most repeated defec
    request and one answer.
 7. The body streams back untouched while a tee counts tokens for the usage history.
 
+## Memory bounds
+
+A conversation body can be many megabytes and several arrive at once, so the request path
+holds memory by construction. A `/v1/messages` body is parsed at most once per request: the
+daemon parses it to decide streaming and hands the dict to `Gateway.handle`, and branch
+identification, the capacity guard, model lanes, ECO, primitive speech, the empty-block
+filter, the upstream request and the Codex bridge all share it (a lazy parse stands in when
+the daemon did not). It is re-serialised at most once, only when something changed it, and
+the request's buffers are released before the response streams. HTTP worker threads are
+pooled with a bounded idle count, upstream HTTPS connections share one SSL context, SSE
+capture normalises line endings and caps an undelimited buffer, usage-history aggregates
+are cached and updated incrementally with a small SQLite page cache, and Codex reasoning
+state is capped in size and age. On Linux with glibc the daemon caps the allocator's arenas
+and mmap threshold and trims free heap pages, rate-limited, so freed request buffers go
+back to the system.
+
 ## Rotation rules
 
-- Requests go to the enabled Profile with the **lowest priority number**.
-- It stays there — *sticky* — until it crosses its `switch_threshold` or hits a real quota
-  limit.
+- Requests stay on the current Profile — *sticky* — until it crosses its
+  `switch_threshold` or `weekly_switch_threshold` or hits a real quota limit.
+- When rotation picks the next Profile, `router.rotation_key` orders the candidates: Claude
+  subscriptions (`kind == "oauth"`) share one band, the best priority among them, and
+  within it the soonest reset of the requested model's window comes first (that model's own
+  weekly window when the readback has one, else the account's weekly reset), with priority
+  only breaking ties. API and Codex Profiles keep their own priority. The same order picks
+  the account "Go back to your first-choice account" returns to, and a new branch's account
+  after the spreading count.
 - Claude OAuth profiles can set `check_five_hour_limit` to `false` to ignore
   five-hour usage for rotation. It defaults to `true`, including for older
   configurations. Weekly and model limits and actual provider rejections still
   apply. Codex and API profiles ignore this setting. Usage polling continues.
 - A brief rate limit is a cooldown, never a state change away from eligible.
+- An unrecognised HTTP 403 (an ended subscription, a revoked permission) is treated as the
+  provider being unavailable: the account cools down with escalating backoff and the request
+  fails over, and the 403 is relayed only when no other account can take it. It is never
+  AUTH_INVALID, since refreshing a still-valid token would flip the account straight back.
+- An HTTP error never moves the rotation pointer or a model lane.
 - A cooldown honours a real `Retry-After`; with none, it backs off exponentially, because
   retrying a rate-limited endpoint every minute never lets the window clear.
 - When a window resets, the Profile rejoins rotation automatically.
@@ -152,10 +179,11 @@ written into `state`.
   account has room. With none, it is served where it would have gone
   (`model_limit_no_alternative`). Attempted accounts are excluded before that fallback.
 - **Fable reservation.** The winner is picked by the ordinary rules first: sticky current,
-  (priority, reset), or the branch ordering. Then a non-Fable request on a Claude
-  subscription that still has Fable is handed to a Claude subscription that has spent
-  its Fable week (`router.reserves_fable`, `fable_spent_subscriptions`;
-  `model_room_handover`). The swap is only ever between oauth Profiles, so it never
+  the reset-first rotation order, or the branch ordering. Then a non-Fable request on a
+  Claude subscription that still has Fable is handed to a Claude subscription that has
+  spent its Fable week, the first of them in that same order, so the soonest reset
+  (`router.reserves_fable`, `fable_spent_subscriptions`; `model_room_handover`). The room
+  filter comes before the order and the reservation after it. The swap is only ever between oauth Profiles, so it never
   moves work to a paid key or a GPT-answered account the priority order wouldn't have
   picked.
 - **Lanes.** While a family is spent on some enabled account (or a lane still holds
@@ -172,9 +200,10 @@ written into `state`.
   (and, for the reservation, on a Fable-spent Claude subscription). A subagent on the
   forced-subagent Profile is never moved by lane policy. Live-agent counts count unique
   `(session, agent)` pairs.
-- **Reading the model.** Only while a family is spent somewhere, a lane exists, or branch
-  identification already parsed the body: the shared parse, else a 4 KB prefix peek, else
-  a full parse. An unconstrained pool reads nothing.
+- **Reading the model.** Only while a family is spent somewhere, a lane exists, or the body
+  was already parsed (the daemon parses every `POST /v1/messages` body once, to decide
+  streaming): the shared parse, else a 4 KB prefix peek, else the request's one lazy parse,
+  which everything after routing reuses. The body is never parsed twice for it.
 - Steps 1 and 3 are honoured regardless, with one Activity line per (account, family). A
   bare 429 still cools down the whole account and requests a usage re-read: it doesn't say
   which model was refused, and the readback does.
