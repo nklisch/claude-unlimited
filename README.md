@@ -115,7 +115,7 @@ Anthropic API keys, your own gateway — and treats them as one continuous suppl
 | 🎚️ | **[Models parity](#which-gpt-model-runs-your-claude-model)** — you decide which GPT model and reasoning effort each Claude model maps to, and what it costs your Codex quota. |
 | 🧠 | **[The 1M context window, through the pool](#the-1m-context-window)** — Claude Code normally drops to 200K behind a proxy; `cu code` gets the million back, and a ChatGPT account in the pool is guarded turn by turn instead of costing you the window. |
 | ⚖️ | **[Balanced sessions](#balancing-sessions-and-subagents-across-accounts)** — `cu code --distribute` spreads the main agent and each subagent across accounts, each staying put so its prompt cache stays warm. |
-| ⏳ | **[Per-model limits](#when-fable-runs-out-but-the-account-hasnt)** — when a plan's Fable week runs out before the account does, the session can move on instead of failing every Fable request. |
+| ⏳ | **[Per-model limits](#when-fable-runs-out-but-the-account-hasnt)** — when a plan's Fable week runs out before the account does, Fable requests move to an account with Fable left and everything else stays put. |
 | 🖥️ | **[The Claude desktop app too](#using-the-claude-desktop-app)** — not just the terminal. One command points it at your pool, and `--revert` puts it back. |
 | 📊 | **A dashboard you'll actually open** — live usage bars, cost tracking, model split, per-project attribution, activity log. |
 | 📈 | **[Statistics](#the-dashboard)** — spend and tokens over time as line charts, broken down by model, project and account, plus what each request *asked for* versus what served it. |
@@ -465,51 +465,64 @@ active sessions. No messages are sent.
   overall windows — Fable, for example, which can run out while the account still looks
   healthy. The same read picks these up; they show as an extra bar (*Fable weekly*) on the
   profile card and in its details, beside the account name in the Profiles table, and as a
-  third meter in the widget's detail card — and a profile can be set to **leave when its
-  Fable week is spent** (see below).
+  third meter in the widget's detail card — and routing follows them (see below).
 
 Turn it off in **Settings → Daemon → Keep usage up to date**.
 
 ### When Fable runs out but the account hasn't
 
 A plan can put a single model on its own weekly clock. You can burn through your Fable week
-while the account's 5h and overall weekly windows still look healthy — and then every Fable
-request fails on an account the pool has every reason to think is fine.
+while the account's 5h and overall weekly windows still look healthy. Fable usage also
+counts against those shared windows.
 
-Each profile has a switch for it: **"Leave this profile when its Fable limit is spent"**, in
-the profile's details (and in the Add-profile form). **Off by default.**
+**Each model goes where it has room.** Nothing to switch on. The usage read is the source
+of truth:
 
-- **Off**: the account keeps serving exactly as it always has. Fable requests get the
-  provider's own limit error; every other model keeps working on that account.
-- **On**: the moment the account's Fable weekly limit is spent, the **whole session moves** to
-  another account — every model, not just Fable requests — and rotation skips the account
-  until the limit resets or a fresh usage read shows room. Nothing about the account's own
-  state changes: it is not marked exhausted, because it isn't.
+- When an account's Fable week is spent (at the profile's *weekly* switch threshold), **only
+  Fable requests** move to an account with Fable left. Sonnet, Opus, Haiku and Claude Code's
+  side calls stay where they are. Fable then stays on its new account while that account
+  keeps serving it, so its prompt cache stays warm. The account is never marked exhausted,
+  because it isn't.
+- While one Claude account has spent its Fable week and another hasn't, **other models
+  prefer the Fable-spent account**. The accounts with Fable left keep their shared 5h and
+  weekly room for Fable. With A (Fable left) and B (Fable spent, plenty of room otherwise),
+  Fable runs on A and everything else on B.
+- That preference only ever swaps one Claude account for another. It never sends work to a
+  ChatGPT account or an API key that your priority order wouldn't have picked.
+- The same holds for any other model that gets its own weekly limit.
 
-**Settings → Session routing → "Switch every profile when its Fable limit is spent"** turns
-the switch on for every profile at once (off by default). While it is off, each profile's own
-switch decides.
+The Profiles page marks the account serving a split-off model (*Serving Fable*), and
+Activity says what moved and why ("Fable requests moved B → A", "Other models moved A → B —
+saving A's Fable room").
 
-Whichever way it is set:
+**Moving them yourself.** A profile's **⋯** menu has two switches, one for each side:
 
-- A **pinned session** (`cu code --profile`) and a standing **Take over** are honoured: you
+- **Take over Fable** switches Fable requests to that account now. Other models stay where
+  they are. Fable stays there while the account has Fable room, then moves to the next
+  account with room on its own, as it would have anyway. An account whose readback says its
+  Fable week is spent is refused, because the switch would fall straight through.
+- **Take over other models** switches every other model to that account, whatever rotation
+  would have picked, until it reaches its threshold or stops being available, and then the
+  next account takes over. Fable keeps the account it was on. A model with its own weekly
+  limit that is spent on the taken-over account goes to the next account with room.
+
+Whichever way it falls:
+
+- A **pinned session** (`cu code --profile`) and **Forced in subagents** are honoured: you
   named an account, so you get it, and the provider's own limit error with it. One line in
   Activity says why.
-- A **pinned branch** moves for good rather than being diverted once, so its prompt cache
-  follows the work — and only once another account can actually take it.
-- If **no** other account can take the session, it stays where it is and you get the
-  provider's real error — we don't invent a local one.
+- A **pinned branch** moves only its spent model's turns, and only when another account
+  can actually take them, so each model's cache follows its work.
+- If **no** account has room for the model, the request goes where it would have gone and
+  you get the provider's real error. We don't invent a local one.
 
 **ChatGPT accounts are covered too**, with the difference the two providers force on us.
-Anthropic tells us a *percentage* per model ("Fable, 43% of your week"), so a Claude account
-counts as spent when that crosses its switch threshold. OpenAI only tells us *whether* a model
-is usable right now — there is no percentage anywhere in what it reports — so a ChatGPT
-account counts as spent when the GPT model your Fable maps to is reported unavailable, and
-comes back when the provider says it has returned. Same behaviour, coarser signal, because that
-is all the provider gives.
+Anthropic gives a *percentage* per model ("Fable, 43% of your week"). OpenAI only tells us
+*whether* a model is usable right now, so a ChatGPT account has no room for a request when
+the GPT model that request maps to on it is reported unavailable. It has room again once
+the provider says the model is back.
 
-API-key profiles report no per-model limits at all; the switch is hidden for them and they
-route exactly as they always have.
+API-key profiles report no per-model limits at all and always count as having room.
 
 ### The 1M context window
 
@@ -706,8 +719,9 @@ rotates only when the account hits its threshold, runs out, or becomes unavailab
 same rules as a Claude Code session. Give each worker, conversation or job its own id and
 they spread across your pool instead of piling onto one account.
 
-**Take over** — from the dashboard or the HUD — still wins over all of it, and holds every
-request on the account you picked until you release it.
+**Take over** — from the dashboard or the HUD — still wins over all of it for every model
+except Fable, until the account you picked reaches its threshold or stops being available.
+Fable has its own **Take over Fable**.
 
 **Knowing when the pool is free.** To hold a batch job back until nobody is working, read
 `GET /api/status`:
@@ -916,7 +930,7 @@ the old `CapacityWidget.app`, the name it had before, keeping your saved positio
   session line — while it is serving, how many agents are on it and for how long; otherwise when
   it was last used. Under that, the model and project of its latest request (a Codex account
   shows the Claude model it translated, e.g. `opus-5 → gpt-5.6-terra`).
-- Right-click (or Control-click) a profile to **Take over**, to **Enable** or **Disable** it, or
+- Right-click (or Control-click) a profile to **Take over** (every model except Fable), to **Enable** or **Disable** it, or
   to choose whether its percentage shows the **5-hour** or the **weekly** window (**Percentage
   shows**). The choice is remembered per profile; a window the provider does not report is greyed
   out, and the detail card marks the meter the percentage is showing.

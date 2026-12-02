@@ -182,35 +182,23 @@ def test_reset_requires_csrf(running_server):
     assert status == 403
 
 
-def test_fable_limit_all_profiles_is_off_and_round_trips(running_server):
-    """The global override for every profile's "leave when Fable is spent"
-    switch. It moves sessions between accounts, so it ships OFF and is only
-    ever on because someone turned it on."""
+def test_retired_routing_settings_are_dropped_not_refused(running_server):
+    """Neither the old "switch every profile when its Fable limit is spent"
+    override nor the older per-model-divert key exists any more: model routing
+    follows each account's usage readback with no switch. An older dashboard
+    sending either gets a 200, and neither comes back on the wire."""
     base, token, _ = running_server
     status, body = _request(f"{base}/api/settings")
-    assert body["settings"]["fable_limit_all_profiles"] is False
-    # The retired pool-wide per-model-divert key is gone from the wire...
-    retired = "model_limit_" + "routing"
-    assert retired not in body["settings"]
+    retired = ("fable_limit_all_profiles", "model_limit_" + "routing")
+    assert not any(key in body["settings"] for key in retired)
 
     status, body = _request(f"{base}/api/settings", "PATCH",
-                             {"fable_limit_all_profiles": True},
+                             {"fable_limit_all_profiles": True, "model_limit_" + "routing": True,
+                              "return_to_preferred": True},
                              headers={"X-CSRF-Token": token})
-    assert status == 200
-    assert body["settings"]["fable_limit_all_profiles"] is True
-
-    _, body = _request(f"{base}/api/settings")
-    assert body["settings"]["fable_limit_all_profiles"] is True
-
-    status, body = _request(f"{base}/api/settings", "PATCH",
-                             {"fable_limit_all_profiles": "yes"},
-                             headers={"X-CSRF-Token": token})
-    assert status == 400
-
-    # ...and is not a settings field any more.
-    status, body = _request(f"{base}/api/settings", "PATCH", {retired: True},
-                             headers={"X-CSRF-Token": token})
-    assert status == 400
+    assert status == 200, body
+    assert body["settings"]["return_to_preferred"] is True
+    assert not any(key in body["settings"] for key in retired)
 
 
 def test_context_1m_accepts_force_1m_and_the_preview_says_so(running_server):

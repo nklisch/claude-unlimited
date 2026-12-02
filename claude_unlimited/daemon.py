@@ -393,10 +393,6 @@ def _profile_to_public_dict(p, runtime=None, usage=None, in_use_now=False) -> di
         "codex_model": p.codex_model,
         "codex_reasoning_effort": p.codex_reasoning_effort,
         "forced_for_subagents": getattr(p, "forced_for_subagents", False),
-        # "Leave when Fable is spent" — the Profile's OWN switch, as configured.
-        # The pool-wide override (Settings.fable_limit_all_profiles) is not
-        # folded in here: the card shows what this Profile has set.
-        "leave_on_fable_limit": getattr(p, "leave_on_fable_limit", False),
         "state": state_value,
         "status_word": _STATUS_WORDS.get(state_value, state_value),
         "usage_5h_percent": runtime.last_usage_percent if runtime is not None else None,
@@ -746,6 +742,13 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                 # Branch-routed agents never move current_profile_id; this is
                 # what they are actually on (profile id -> live agents).
                 "live_agents": _gateway.live_agent_counts(),
+                # Model lanes on a different account than the current one:
+                # "Fable requests are served by A" while everything else is on
+                # B, because B has spent its Fable week. Empty while nothing
+                # is split.
+                "model_lanes": [dict(lane, profile_name=(pool.get(lane["profile_id"]).name
+                                                         if pool.get(lane["profile_id"]) else None))
+                                for lane in _gateway.model_lanes()],
                 # Issue #3: `in_use_now` on /api/profiles is smoothed by a
                 # 15-minute grace so the Dashboard light does not flicker, so
                 # scripts using it as an idle signal see a false busy. These
@@ -1138,7 +1141,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     self._send_json(200, {"profile": _profile_to_public_dict(existing), "reused_existing": True})
                     return
 
-                p = profile_repo.create_profile(credential=credential, **body)
+                p = profile_repo.create_profile(credential=credential,
+                                                **profile_repo.without_retired_fields(body))
                 self._send_json(201, {"profile": _profile_to_public_dict(p)})
                 # Populate usage now rather than leaving the card blank until
                 # this account happens to serve a request.
@@ -1166,6 +1170,28 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                                        "message": "Enable this Profile first — Take over doesn't re-enable it."})
                 return
             _gateway.force_active(profile_id)
+            runtime_map = _gateway.runtime_snapshot()
+            self._send_json(200, {"profile": _profile_to_public_dict(profile, runtime_map.get(profile_id))})
+            return
+
+        if path.startswith("/api/profiles/") and path.endswith("/take-over-fable"):
+            # "Take over Fable": switches Fable to this Profile, beside "Take
+            # over" above, which now covers every other model. A switch, not a
+            # pin — Fable falls to the next account once this one runs out.
+            # Session state only: nothing is written to the Pool config.
+            profile_id = path.removeprefix("/api/profiles/").removesuffix("/take-over-fable")
+            profile = next((p for p in profile_repo.list_profiles() if p.id == profile_id), None)
+            if profile is None:
+                self._send_json(404, {"error": "not_found", "message": "No profile with that id."})
+                return
+            if not profile.enabled:
+                self._send_json(400, {"error": "disabled",
+                                       "message": "Enable this Profile first — Take over doesn't re-enable it."})
+                return
+            refused = _gateway.take_over_fable(profile_id)
+            if refused is not None:
+                self._send_json(400, {"error": "no_room", "message": refused})
+                return
             runtime_map = _gateway.runtime_snapshot()
             self._send_json(200, {"profile": _profile_to_public_dict(profile, runtime_map.get(profile_id))})
             return

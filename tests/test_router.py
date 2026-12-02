@@ -14,10 +14,11 @@ from claude_unlimited.router import (
     RequestFit,
     choose,
     choose_for_new_branch,
-    fable_spent,
     fits,
-    must_leave,
+    has_room,
+    model_spent,
     observe,
+    reserves_fable,
     recover_expired_cooldowns,
 )
 
@@ -220,12 +221,12 @@ def test_recover_expired_exhausted_clears_usage_percent():
 # ---------------------------------------------------------------------------
 
 def _rt_with_fable(pid, priority, percent, *, threshold=98.0, resets_at=None,
-                   state=None, leave=True):
+                   state=None, kind="oauth"):
     from claude_unlimited.observation import ModelWindow
 
-    rt = ProfileRuntime(profile_id=pid, priority=priority, switch_threshold=threshold,
-                        automatic=True, state=state or ProfileState.ELIGIBLE,
-                        leave_on_fable_limit=leave)
+    rt = ProfileRuntime(profile_id=pid, priority=priority, switch_threshold=50.0,
+                        weekly_switch_threshold=threshold,
+                        automatic=True, state=state or ProfileState.ELIGIBLE, kind=kind)
     rt.model_usage = (ModelWindow(name="Fable", percent=percent, resets_at=resets_at),)
     return rt
 
@@ -235,137 +236,172 @@ EARLIER = datetime(2020, 1, 1, tzinfo=timezone.utc)
 NOW_ = datetime(2026, 9, 20, tzinfo=timezone.utc)
 
 
-def test_fable_spent_reads_the_fable_window_only():
+def _req(bucket, *no_room) -> RequestFit:
+    """One request's model facts, as the gateway resolves them."""
+    return RequestFit(no_room=frozenset(no_room), bucket=bucket)
+
+
+def test_model_spent_reads_that_familys_window_only():
     spent = _rt_with_fable("a", 1, 100.0, resets_at=LATER)
-    assert fable_spent(spent, NOW_) is True
+    assert model_spent(spent, "Fable", NOW_) is True
     # Not a state change: the account itself is fine.
     assert spent.state == ProfileState.ELIGIBLE
-
-    from claude_unlimited.observation import ModelWindow
-    other = ProfileRuntime(profile_id="b", priority=1, switch_threshold=98.0, automatic=True)
-    other.model_usage = (ModelWindow(name="Opus", percent=100.0, resets_at=LATER),)
-    assert fable_spent(other, NOW_) is False, "a different model's bucket is not Fable"
+    assert model_spent(spent, "Opus", NOW_) is False, "a different model's bucket is not Fable"
     # The provider's display name is matched case-insensitively.
-    lower = _rt_with_fable("c", 1, 100.0, resets_at=LATER)
-    lower.model_usage = (ModelWindow(name="fable", percent=100.0, resets_at=LATER),)
-    assert fable_spent(lower, NOW_) is True
+    assert model_spent(spent, "fable", NOW_) is True
 
 
-def test_an_account_with_no_fable_bucket_is_never_spent():
-    """Parity across kinds: an api account reports no per-model buckets and
-    must route exactly as it does today."""
-    plain = ProfileRuntime(profile_id="b", priority=2, switch_threshold=98.0, automatic=True,
-                           leave_on_fable_limit=True)
-    assert fable_spent(plain, NOW_) is False
-    assert must_leave(plain, NOW_) is False
+def test_a_model_window_uses_the_weekly_threshold_not_the_five_hour_one():
+    """It is a weekly window. _rt_with_fable sets the five-hour threshold to
+    50 on purpose: 60% Fable is below the weekly 98 and so not spent."""
+    assert model_spent(_rt_with_fable("a", 1, 60.0, resets_at=LATER), "Fable", NOW_) is False
+    assert model_spent(_rt_with_fable("a", 1, 97.9, resets_at=LATER), "Fable", NOW_) is False
+    assert model_spent(_rt_with_fable("a", 1, 98.0, resets_at=LATER), "Fable", NOW_) is True
+    assert model_spent(_rt_with_fable("a", 1, 99.0, threshold=100.0, resets_at=LATER), "Fable", NOW_) is False
 
 
-def test_a_bucket_past_its_own_reset_is_stale_not_spent():
-    """Holding an account back on a window that has already refilled would be
-    wrong in the unsafe direction — it idles capacity that exists."""
-    stale = _rt_with_fable("a", 1, 100.0, resets_at=EARLIER)
-    assert fable_spent(stale, NOW_) is False
-    assert must_leave(stale, NOW_) is False
+def test_an_account_with_no_bucket_or_a_stale_one_is_never_spent():
+    """A window past its own reset has refilled; holding the account back on
+    it would idle capacity that exists. An api account reports no buckets."""
+    assert model_spent(_rt_with_fable("a", 1, 100.0, resets_at=EARLIER), "Fable", NOW_) is False
+    plain = ProfileRuntime(profile_id="b", priority=2, switch_threshold=98.0, automatic=True, kind="api")
+    assert model_spent(plain, "Fable", NOW_) is False
 
 
-def test_a_bucket_below_the_threshold_is_not_spent():
-    assert fable_spent(_rt_with_fable("a", 1, 97.9, resets_at=LATER), NOW_) is False
-    assert fable_spent(_rt_with_fable("a", 1, 98.0, resets_at=LATER), NOW_) is True
+def test_a_codex_account_is_never_spent_by_window_name():
+    """Codex reports availability by GPT id; whether THIS request can be served
+    there is resolved per request by the gateway into RequestFit.no_room."""
+    codex = _rt_with_fable("c", 1, 100.0, resets_at=LATER, kind="codex")
+    assert model_spent(codex, "Fable", NOW_) is False
 
 
-def test_a_codex_account_is_spent_through_its_blocked_models():
-    """OpenAI reports availability by GPT id; the gateway resolves that into
-    Claude base ids. A blocked Fable model means the account is spent; a
-    blocked model of another family does not."""
-    codex = ProfileRuntime(profile_id="c", priority=1, switch_threshold=98.0, automatic=True,
-                           leave_on_fable_limit=True, blocked_models=frozenset({"claude-fable-5"}))
-    assert fable_spent(codex, NOW_) is True
-    assert must_leave(codex, NOW_) is True
-    opus_only = ProfileRuntime(profile_id="c", priority=1, switch_threshold=98.0, automatic=True,
-                               leave_on_fable_limit=True, blocked_models=frozenset({"claude-opus-5"}))
-    assert fable_spent(opus_only, NOW_) is False
+def test_no_room_keeps_a_model_off_an_account_and_nothing_else():
+    a = _rt_with_fable("a", 1, 10.0, resets_at=LATER)
+    assert has_room(a, None) and has_room(a, _req("Fable"))
+    assert not has_room(a, _req("Fable", "a"))
+    assert a.state == ProfileState.ELIGIBLE
 
 
-def test_with_the_switch_off_a_spent_fable_week_changes_nothing():
-    """Off by default: the account stays exactly as it always was — sticky,
-    a candidate, and a place for new branches."""
-    a = _rt_with_fable("a", 1, 100.0, resets_at=LATER, leave=False)
-    b = _rt_with_fable("b", 2, 10.0, resets_at=LATER, leave=False)
-    assert fable_spent(a, NOW_) is True
-    assert must_leave(a, NOW_) is False
-    pool = PoolSnapshot(profiles=[a, b], current_profile_id="a")
-    assert choose(pool, NOW_) == choose(pool, NOW_)
-    assert choose(pool, NOW_).profile_id == "a"
-    assert choose(pool, NOW_).reason == "sticky"
-    assert choose_for_new_branch(PoolSnapshot(profiles=[a, b]), NOW_, {}).profile_id == "a"
+# --- the owner's case: A has Fable room, B has spent its Fable week ---------
+
+def _split_pool(current):
+    return PoolSnapshot(profiles=[_rt_with_fable("a", 1, 20.0, resets_at=LATER),
+                                  _rt_with_fable("b", 2, 100.0, resets_at=LATER)],
+                        current_profile_id=current)
 
 
-def test_with_the_switch_on_the_whole_session_moves():
-    """Not just Fable requests: choose() takes no model at all, so the same
-    decision applies to a Sonnet turn, a Haiku helper call, anything."""
-    pool = PoolSnapshot(profiles=[_rt_with_fable("a", 1, 100.0, resets_at=LATER),
-                                  _rt_with_fable("b", 2, 10.0, resets_at=LATER)],
+def test_fable_goes_to_the_account_with_fable_room():
+    assert choose(_split_pool("a"), NOW_, _req("Fable", "b")).profile_id == "a"
+    assert choose(_split_pool("a"), NOW_, _req("Fable", "b")).reason == "sticky"
+    # Starting from the Fable-spent account, Fable moves — named by cause.
+    decision = choose(_split_pool("b"), NOW_, _req("Fable", "b"))
+    assert (decision.profile_id, decision.reason) == ("a", "model_limit_handover")
+
+
+def test_other_models_go_to_the_fable_spent_account_to_save_fable_room():
+    """Priority alone would keep Sonnet on A, spending the shared five-hour
+    and weekly room that A's Fable also needs."""
+    decision = choose(_split_pool("a"), NOW_, _req("Sonnet"))
+    assert (decision.profile_id, decision.reason) == ("b", "model_room_handover")
+    assert choose(_split_pool("b"), NOW_, _req("Sonnet")).reason == "sticky"
+    assert choose(_split_pool(None), NOW_, _req("Haiku")).profile_id == "b"
+    # A model the family table does not know is not Fable either.
+    assert choose(_split_pool(None), NOW_, _req(None)).profile_id == "b"
+
+
+def test_nothing_is_reserved_while_no_claude_account_has_spent_fable():
+    pool = PoolSnapshot(profiles=[_rt_with_fable("a", 1, 20.0, resets_at=LATER),
+                                  _rt_with_fable("b", 2, 30.0, resets_at=LATER)],
                         current_profile_id="a")
-    decision = choose(pool, NOW_)
-    assert decision.profile_id == "b"
-    # Not "rotated": the account did not run out, its Fable week did.
-    assert decision.reason == "fable_limit_handover"
-    # And it is not a candidate for anything new either.
-    assert choose_for_new_branch(PoolSnapshot(profiles=pool.profiles), NOW_, {}).profile_id == "b"
+    assert choose(pool, NOW_, _req("Sonnet")).reason == "sticky"
+    # And with no model facts at all, routing is exactly what it always was.
+    assert choose(_split_pool("a"), NOW_, None).reason == "sticky"
 
 
-def test_the_global_override_turns_it_on_for_a_profile_whose_own_flag_is_off():
-    """router.py sees only the RESOLVED value (gateway._sync_snapshot ORs the
-    profile flag with Settings.fable_limit_all_profiles). A runtime built
-    with the resolved True leaves; the same account resolved False stays."""
-    resolved_on = _rt_with_fable("a", 1, 100.0, resets_at=LATER, leave=True)
-    resolved_off = _rt_with_fable("a", 1, 100.0, resets_at=LATER, leave=False)
-    b = _rt_with_fable("b", 2, 10.0, resets_at=LATER, leave=False)
-    assert choose(PoolSnapshot(profiles=[resolved_on, b], current_profile_id="a"), NOW_).profile_id == "b"
-    assert choose(PoolSnapshot(profiles=[resolved_off, b], current_profile_id="a"), NOW_).profile_id == "a"
+def test_the_reservation_never_crosses_into_a_paid_or_gpt_answered_account():
+    """Review finding: sorting by "reserved" first would put a paid key or a
+    ChatGPT account at priority 2 ahead of the Claude account at priority 3.
+    The winner is picked by the ordinary rules, then swapped only for another
+    Claude subscription."""
+    for kind in ("api", "codex"):
+        middle = ProfileRuntime(profile_id="m", priority=2, switch_threshold=98.0, automatic=True, kind=kind)
+        pool = PoolSnapshot(profiles=[_rt_with_fable("a", 1, 20.0, resets_at=LATER), middle,
+                                      _rt_with_fable("b", 3, 100.0, resets_at=LATER)],
+                            current_profile_id=None)
+        assert choose(pool, NOW_, _req("Sonnet")).profile_id == "b", kind
+        # With no Fable-spent Claude account to swap with, priority stands.
+        no_swap = PoolSnapshot(profiles=[_rt_with_fable("a", 1, 20.0, resets_at=LATER), middle])
+        assert choose(no_swap, NOW_, _req("Sonnet")).profile_id == "a", kind
+        # A non-Claude winner is never reserved.
+        first = PoolSnapshot(profiles=[ProfileRuntime(profile_id="m", priority=1, switch_threshold=98.0,
+                                                      automatic=True, kind=kind),
+                                       _rt_with_fable("b", 2, 100.0, resets_at=LATER)])
+        assert choose(first, NOW_, _req("Sonnet")).profile_id == "m", kind
 
 
-def test_with_no_alternative_the_session_stays_and_is_served_anyway():
-    """Decision 8: degrade honestly. Refusing locally invents an error; going
-    ahead gets the user the provider's own."""
+def test_fable_itself_is_never_moved_off_an_account_to_save_fable_room():
+    assert reserves_fable(_rt_with_fable("a", 1, 20.0, resets_at=LATER), _req("Fable"), NOW_) is False
+    assert reserves_fable(_rt_with_fable("a", 1, 20.0, resets_at=LATER), _req("Opus"), NOW_) is True
+    assert reserves_fable(_rt_with_fable("a", 1, 100.0, resets_at=LATER), _req("Opus"), NOW_) is False
+
+
+def test_with_no_room_anywhere_the_request_is_served_anyway():
+    """Degrade honestly: refusing locally invents an error; going ahead gets
+    the user the provider's own."""
     pool = PoolSnapshot(profiles=[_rt_with_fable("a", 1, 100.0, resets_at=LATER),
                                   _rt_with_fable("b", 2, 100.0, resets_at=LATER)],
-                        current_profile_id="a")
-    decision = choose(pool, NOW_)
-    assert decision.profile_id == "a"
-    assert decision.reason == "fable_limit_no_alternative"
-    # With no current pointer at all, the best-ranked spent account is used.
+                        current_profile_id="b")
+    decision = choose(pool, NOW_, _req("Fable", "a", "b"))
+    assert (decision.profile_id, decision.reason) == ("b", "model_limit_no_alternative")
     fresh = PoolSnapshot(profiles=pool.profiles, current_profile_id=None)
-    assert choose(fresh, NOW_).profile_id == "a"
-    assert choose(fresh, NOW_).reason == "fable_limit_no_alternative"
+    assert choose(fresh, NOW_, _req("Fable", "a", "b")).profile_id == "a"
     # ...and a new branch is still placed rather than refused.
-    assert choose_for_new_branch(fresh, NOW_, {}).profile_id is not None
+    assert choose_for_new_branch(fresh, NOW_, {}, fit=_req("Fable", "a", "b")).profile_id is not None
 
 
-def test_a_spent_account_becomes_a_candidate_again_when_its_bucket_shows_room():
+def test_an_account_already_tried_is_out_before_the_serve_anyway_degrade():
+    """Review finding: B's readback may be stale and B could serve. A account
+    that just refused this request must not be handed it straight back."""
+    pool = PoolSnapshot(profiles=[_rt_with_fable("a", 1, 20.0, resets_at=LATER),
+                                  _rt_with_fable("b", 2, 100.0, resets_at=LATER)],
+                        current_profile_id="a")
+    decision = choose(pool, NOW_, _req("Fable", "a", "b"), exclude=frozenset({"a"}))
+    assert (decision.profile_id, decision.reason) == ("b", "model_limit_no_alternative")
+    assert choose(pool, NOW_, _req("Fable"), exclude=frozenset({"a", "b"})).reason == "no_eligible_profile"
+
+
+def test_a_spent_account_takes_its_model_again_once_a_read_shows_room():
     """Nothing is written into `state`, so a fresh usage read is all it takes."""
     from claude_unlimited.observation import ModelWindow, UsageSnapshot
 
-    a = _rt_with_fable("a", 1, 100.0, resets_at=LATER)
-    b = _rt_with_fable("b", 2, 10.0, resets_at=LATER)
-    pool = PoolSnapshot(profiles=[a, b], current_profile_id="a")
-    assert choose(pool, NOW_).profile_id == "b"
-    refreshed = observe(pool, "a", UsageSnapshot(
+    pool = _split_pool("b")
+    refreshed = observe(pool, "b", UsageSnapshot(
         percent=10.0, resets_at=LATER, confidence="measured",
         model_windows=(ModelWindow(name="Fable", percent=5.0, resets_at=LATER),)), NOW_)
-    assert must_leave(refreshed.profiles[0], NOW_) is False
-    assert choose(refreshed, NOW_).profile_id == "a"
+    assert model_spent(refreshed.profiles[1], "Fable", NOW_) is False
+    # A real response carries no model windows and must not erase the read.
+    kept = observe(pool, "b", UsageSnapshot(percent=10.0, resets_at=LATER, confidence="measured"), NOW_)
+    assert model_spent(kept.profiles[1], "Fable", NOW_) is True
 
 
-def test_an_exhausted_spent_account_is_not_revived_by_the_fable_rule():
-    """must_leave() is ANDed onto the ordinary ELIGIBLE filter, never a
-    replacement for it."""
+def test_an_exhausted_account_is_not_revived_by_the_room_rule():
+    """Room is ANDed onto the ordinary ELIGIBLE filter, never a replacement."""
     pool = PoolSnapshot(profiles=[_rt_with_fable("a", 1, 10.0, resets_at=LATER, state=ProfileState.EXHAUSTED),
                                   _rt_with_fable("b", 2, 100.0, resets_at=LATER)],
                         current_profile_id="a")
-    decision = choose(pool, NOW_)
-    assert decision.profile_id == "b"
-    assert decision.reason == "fable_limit_no_alternative"
+    decision = choose(pool, NOW_, _req("Fable", "b"))
+    assert (decision.profile_id, decision.reason) == ("b", "model_limit_no_alternative")
+
+
+def test_a_new_branch_takes_room_and_the_reservation_after_its_own_ordering():
+    pool = PoolSnapshot(profiles=[_rt_with_fable("a", 1, 20.0, resets_at=LATER),
+                                  _rt_with_fable("b", 2, 100.0, resets_at=LATER)])
+    # Count-first would give A the branch (no pins yet)…
+    assert choose_for_new_branch(pool, NOW_, {"b": 3}, fit=_req("Fable", "b")).profile_id == "a"
+    # …but a non-Fable branch leaves A's Fable room alone.
+    assert choose_for_new_branch(pool, NOW_, {"b": 3}, fit=_req("Sonnet")).profile_id == "b"
+    # Without model facts it spreads exactly as before.
+    assert choose_for_new_branch(pool, NOW_, {"b": 3}).profile_id == "a"
 
 
 # --- the per-request capacity fit (docs/adr/0009) ---------------------------
@@ -405,23 +441,17 @@ def test_when_nothing_fits_the_reason_is_distinct_from_no_eligible_profile():
     assert choose(empty, NOW, _over("c")).reason == "no_eligible_profile"
 
 
-def test_over_capacity_is_not_a_fable_style_serve_anyway_degrade():
-    """A spent Fable week has "serve anyway, the provider says no" as its
-    honest degrade; an overflow has none (the backend's 400 is one the client
-    cannot recover from). So the no-alternative path never lands on an
-    over-capacity account, current or otherwise."""
-    pool = PoolSnapshot(profiles=[rt("c", leave_on_fable_limit=True, blocked_models=frozenset({"claude-fable-5"})),
-                                  rt("a", priority=2)],
-                         current_profile_id="c")
-    # a fits but must leave; c is over capacity: a is still the only choice.
-    decision = choose(pool, NOW, _over("c"))
-    assert decision.profile_id == "a"
-    both_leaving = PoolSnapshot(
-        profiles=[rt("c", leave_on_fable_limit=True, blocked_models=frozenset({"claude-fable-5"})),
-                  rt("a", priority=2, leave_on_fable_limit=True, blocked_models=frozenset({"claude-fable-5"}))],
-        current_profile_id="c")
-    decision = choose(both_leaving, NOW, _over("c"))
-    assert (decision.profile_id, decision.reason) == ("a", "fable_limit_no_alternative")
+def test_over_capacity_is_not_a_spent_model_style_serve_anyway_degrade():
+    """A spent model has "serve anyway, the provider says no" as its honest
+    degrade; an overflow has none (the backend's 400 is one the client cannot
+    recover from). So the no-alternative path never lands on an over-capacity
+    account, current or otherwise."""
+    pool = PoolSnapshot(profiles=[rt("c"), rt("a", priority=2)], current_profile_id="c")
+    over_and_spent = RequestFit(over_capacity=frozenset({"c"}), no_room=frozenset({"c"}), bucket="Fable")
+    assert choose(pool, NOW, over_and_spent).profile_id == "a"
+    both_spent = RequestFit(over_capacity=frozenset({"c"}), no_room=frozenset({"c", "a"}), bucket="Fable")
+    decision = choose(pool, NOW, both_spent)
+    assert (decision.profile_id, decision.reason) == ("a", "model_limit_no_alternative")
 
 
 def test_a_manual_only_current_over_capacity_hands_over_to_an_automatic_one():
@@ -439,11 +469,8 @@ def test_a_new_branch_never_lands_on_an_over_capacity_account():
         == "no_eligible_profile"
 
 
-def test_a_new_branch_prefers_a_fitting_account_over_a_leaving_one_that_fits():
-    """Both filters compose: fit first (hard), then the soft must_leave."""
-    pool = PoolSnapshot(profiles=[
-        rt("c", priority=1),
-        rt("a", priority=2, leave_on_fable_limit=True, blocked_models=frozenset({"claude-fable-5"})),
-        rt("b", priority=3),
-    ])
-    assert choose_for_new_branch(pool, NOW, {}, fit=_over("c")).profile_id == "b"
+def test_a_new_branch_prefers_a_fitting_account_with_room_over_one_without():
+    """Both filters compose: fit first (hard), then room (soft)."""
+    pool = PoolSnapshot(profiles=[rt("c", priority=1), rt("a", priority=2), rt("b", priority=3)])
+    fit = RequestFit(over_capacity=frozenset({"c"}), no_room=frozenset({"a"}), bucket="Fable")
+    assert choose_for_new_branch(pool, NOW, {}, fit=fit).profile_id == "b"

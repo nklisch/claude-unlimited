@@ -93,15 +93,6 @@ class Profile:
     # A disabled holder counts as none: subagents then follow the pin.
     # See gateway.py's branch pinning and handle().
     forced_for_subagents: bool = False
-    # "When this account's Fable weekly limit runs out, switch to another
-    # profile." OFF by default. While the account's Fable bucket is spent the
-    # WHOLE session leaves it — every model, not just Fable requests — and it
-    # is not a rotation candidate until the bucket resets or a usage read
-    # shows room again. Derived per request from the usage windows, never
-    # written into the runtime state. Settings.fable_limit_all_profiles turns
-    # it on for every Profile at once. Meaningless for an api-kind Profile
-    # (an API key reports no Fable limit) but kept so it round-trips.
-    leave_on_fable_limit: bool = False
     # Separate from the primary (usually five-hour) threshold. Older config
     # files inherit their existing primary value in load_pool().
     weekly_switch_threshold: float = DEFAULT_SWITCH_THRESHOLD
@@ -181,13 +172,6 @@ class Settings:
     # would move live agents — so the return only ever happens on a pool that
     # has been idle long enough for that to cost nothing.
     return_to_preferred: bool = False
-    # Global override for Profile.leave_on_fable_limit: while on, every Profile
-    # behaves as if its own switch were on — an account whose Fable weekly
-    # limit is spent hands the whole session to another account. While off,
-    # each Profile's own switch decides. OFF by default: it changes which
-    # account a session lands on, so it must be chosen. It never overrides an
-    # explicit `--profile` pin or a standing Take over.
-    fable_limit_all_profiles: bool = False
     # 1M context for `cu code` sessions. Claude Code budgets a native-1M model
     # (Sonnet 5, Opus 4.7/4.8/5/5.5, Fable 5/5.1, Mythos 5/5.1) at 200K whenever
     # ANTHROPIC_BASE_URL is not api.anthropic.com, because it cannot verify that
@@ -276,7 +260,6 @@ def load_pool() -> Pool:
             codex_model=p.get("codex_model"),
             codex_reasoning_effort=upgrade_reasoning_effort(p.get("codex_reasoning_effort")),
             forced_for_subagents=bool(p.get("forced_for_subagents", False)),
-            leave_on_fable_limit=p.get("leave_on_fable_limit") is True,
         )
         for p in data.get("profiles", [])
     ]
@@ -303,11 +286,6 @@ def load_pool() -> Pool:
         # explicit true reads as off.
         codex_spend_credits=settings_data.get("codex_spend_credits") is True,
         return_to_preferred=bool(settings_data.get("return_to_preferred", False)),
-        # Off by default and strict: only an explicit true turns it on. The
-        # older pool-wide per-model-divert key is deliberately NOT read — it
-        # meant something else (divert one model's requests, not move the
-        # session) and is simply ignored if an old config still carries it.
-        fable_limit_all_profiles=settings_data.get("fable_limit_all_profiles") is True,
         # An unknown value falls back to the DEFAULT, not to off: this one is
         # not a "changes what the model sees" switch, and a typo should not
         # quietly cost the user 800K of context.
@@ -379,8 +357,13 @@ _SETTINGS_FIELDS = {
     "notify_approaching_threshold", "notify_rotated", "notify_quota_reset", "notify_needs_attention",
     "distribute_sessions_default", "keep_usage_fresh", "model_parity",
     "eco_tier", "speech_level", "codex_spend_credits", "return_to_preferred",
-    "fable_limit_all_profiles", "context_1m",
+    "context_1m",
 }
+
+# Settings that no longer exist. A request or a bundle from an older dashboard
+# may still carry them; they are dropped rather than refused, because model
+# routing now follows each account's usage readback with no switch at all.
+RETIRED_SETTINGS_FIELDS = frozenset({"fable_limit_all_profiles", "model_limit_routing"})
 
 
 def upgrade_reasoning_effort(effort):
@@ -480,18 +463,16 @@ def validated_settings_changes(changes: dict) -> dict:
     """Validates a settings payload. Shared by PATCH /api/settings and by
     bundle import, so an imported bundle cannot set something the API would
     have refused."""
+    changes = {k: v for k, v in changes.items() if k not in RETIRED_SETTINGS_FIELDS}
     unknown = set(changes) - _SETTINGS_FIELDS
     if unknown:
         raise ValueError(f"Cannot change settings fields: {sorted(unknown)}")
-    changes = dict(changes)
     if "keep_usage_fresh" in changes and not isinstance(changes["keep_usage_fresh"], bool):
         raise ValueError("keep_usage_fresh must be true or false")
     if "codex_spend_credits" in changes and not isinstance(changes["codex_spend_credits"], bool):
         raise ValueError("codex_spend_credits must be true or false")
     if "return_to_preferred" in changes and not isinstance(changes["return_to_preferred"], bool):
         raise ValueError("return_to_preferred must be true or false")
-    if "fable_limit_all_profiles" in changes and not isinstance(changes["fable_limit_all_profiles"], bool):
-        raise ValueError("fable_limit_all_profiles must be true or false")
     if "context_1m" in changes and changes["context_1m"] not in CONTEXT_1M_MODES:
         raise ValueError(f"context_1m must be one of {CONTEXT_1M_MODES}")
     if "update_mode" in changes and changes["update_mode"] not in UPDATE_MODES:
