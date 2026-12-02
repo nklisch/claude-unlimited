@@ -99,6 +99,10 @@ kind is not verified on the others — this is the project's most repeated defec
 - Requests go to the enabled Profile with the **lowest priority number**.
 - It stays there — *sticky* — until it crosses its `switch_threshold` or hits a real quota
   limit.
+- Claude OAuth profiles can set `check_five_hour_limit` to `false` to ignore
+  five-hour usage for rotation. It defaults to `true`, including for older
+  configurations. Weekly and model limits and actual provider rejections still
+  apply. Codex and API profiles ignore this setting. Usage polling continues.
 - A brief rate limit is a cooldown, never a state change away from eligible.
 - A cooldown honours a real `Retry-After`; with none, it backs off exponentially, because
   retrying a rate-limited endpoint every minute never lets the window clear.
@@ -213,10 +217,12 @@ request body — is only computed when a per-branch mode can apply to the reques
 `api.anthropic.com/api/oauth/usage` for oauth Profiles, `chatgpt.com/backend-api/wham/usage`
 for subscription codex Profiles — and converts each response into the same rate-limit
 headers a real response carries, so `daemon._record_ping` feeds it through the ordinary
-observation path. `Scheduler` decides who is due: only while the user is present (proxied
-traffic or `POST /api/presence` from real Dashboard input, idle after 30 minutes), one read
-per account every 5–10 minutes counted from its last reading from *any* source
-(`Gateway.usage_observed_at`), at most two per 30-second tick. A 429 backs off 15 min → 6 h
+observation path. Anthropic readings can contain either or both account windows;
+a weekly reading remains usable when the five-hour window is absent. Missing
+windows are never invented as zero usage. `Scheduler` reads each enabled account
+about every five minutes, including while idle, with at most two reads per
+30-second tick. Its persisted endpoint polling clock is independent of passive
+response observations. A 429 backs off 15 min → 6 h
 and pauses the provider; 401/403 backs off 1 h → 24 h without touching the Profile's state;
 other failures 5 min → 1 h. Backoff persists in `usage_probe_state.json`. Tokens are
 refreshed only through the existing per-Profile refresh clocks. Off switch:

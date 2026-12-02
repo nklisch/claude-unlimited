@@ -446,6 +446,32 @@ def test_the_body_is_parsed_at_most_once_per_request(pool_env, monkeypatch):
     assert calls == [1], "branch pinning: one parse, not two"
 
 
+def test_a_model_the_peek_cannot_see_still_routes_on_one_parse(pool_env, monkeypatch):
+    """When the model is not at the front of the body, model lanes read it
+    from the request's one shared parse, which the rest of the request
+    reuses: the body is still decoded once, and the lane still applies."""
+    import json as real_json
+    save_pool(Pool(profiles=[prof("a", priority=1), prof("b", priority=2)]))
+    gw = healthy_gateway()
+    serve(gw, hdrs())
+    _spend_fable_on(gw, "a")
+    body = real_json.dumps({"messages": [{"role": "user", "content": "x" * 20_000}],
+                            "model": FABLE}).encode()
+    loads = []
+    real_loads = gateway_module.json.loads
+
+    def counting_loads(s, *a, **k):
+        if len(s) >= 10_000:
+            loads.append(1)
+        return real_loads(s, *a, **k)
+
+    monkeypatch.setattr(gateway_module.json, "loads", counting_loads)
+    result = gw.handle("POST", "/v1/messages", hdrs(), body)
+    list(result.body_chunks or [])
+    assert result.profile_id == "b", "Fable moved to the account with Fable room"
+    assert loads == [1]
+
+
 
 # ---- "serving for" in the widget ------------------------------------------
 

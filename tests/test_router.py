@@ -474,3 +474,34 @@ def test_a_new_branch_prefers_a_fitting_account_with_room_over_one_without():
     pool = PoolSnapshot(profiles=[rt("c", priority=1), rt("a", priority=2), rt("b", priority=3)])
     fit = RequestFit(over_capacity=frozenset({"c"}), no_room=frozenset({"a"}), bucket="Fable")
     assert choose_for_new_branch(pool, NOW, {}, fit=fit).profile_id == "b"
+
+
+def test_ignored_five_hour_usage_keeps_account_eligible_but_weekly_still_drains():
+    from claude_unlimited.router import primary_spent
+    later = NOW + timedelta(hours=2)
+    pool = PoolSnapshot([rt("a", check_five_hour_limit=False), rt("b")], current_profile_id="a")
+    reading = UsageSnapshot(confidence="measured", percent=100.0, resets_at=later, percent_7d=20.0, resets_at_7d=later)
+    pool = observe(pool, "a", reading, NOW)
+    pool = observe(pool, "b", reading, NOW)
+    assert pool.profiles[0].state == ProfileState.ELIGIBLE
+    assert not primary_spent(pool.profiles[0], NOW, 90)
+    assert pool.profiles[1].state == ProfileState.DRAINING
+    assert choose(pool, NOW).profile_id == "a"
+    pool = observe(pool, "a", UsageSnapshot(confidence="measured", percent=100.0, resets_at=later,
+                                            percent_7d=100.0, resets_at_7d=later), NOW)
+    assert pool.profiles[0].state == ProfileState.DRAINING
+
+
+def test_ignored_five_hour_check_preserves_model_limit_and_provider_failures():
+    from claude_unlimited.observation import ModelWindow
+    later = NOW + timedelta(hours=2)
+    pool = PoolSnapshot([rt("a", check_five_hour_limit=False)])
+    pool = observe(pool, "a", UsageSnapshot(confidence="measured", percent=100.0, resets_at=later,
+                        model_windows=(ModelWindow(name="Fable", percent=100.0, resets_at=later),)), NOW)
+    assert model_spent(pool.profiles[0], "Fable", NOW)
+    rejected = observe(pool, "a", QuotaExhausted(resets_at=later), NOW)
+    assert rejected.profiles[0].state == ProfileState.EXHAUSTED
+    assert choose(rejected, NOW).profile_id is None
+    limited = observe(pool, "a", ShortRateLimit(retry_after_seconds=60), NOW)
+    assert limited.profiles[0].state == ProfileState.COOLDOWN
+    assert choose(limited, NOW).profile_id is None

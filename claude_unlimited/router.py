@@ -10,8 +10,13 @@ Rotation rules:
     own switch threshold (five-hour or weekly), or it returns quota-exhausted.
   - Never rotate on a bare short rate-limit; that Profile gets a cooldown,
     not a state change away from ELIGIBLE.
-  - Tie-break among equally-eligible Profiles: lowest priority number wins;
-    among equal priority, whichever has the freshest (or no) usage snapshot.
+  - Order when rotating: Claude subscriptions share one band (the best
+    priority among them) and take the soonest reset of the requested model's
+    window first (its own weekly window, else the account's weekly reset),
+    with priority only breaking ties; api and codex Profiles keep their own
+    priority. Stickiness comes first: the order only picks where to go next.
+  - A Claude subscription can turn its five-hour check off: its five-hour
+    window then neither rotates it away nor orders it.
   - Model room: a request never goes to an account whose usage readback says
     the request's model is spent there while another account has room for it
     (RequestFit.no_room, resolved by the gateway).
@@ -68,6 +73,8 @@ class ProfileRuntime:
     # oauth Profile model_spent() reads them; on a codex Profile they are
     # GPT-model availability, which the gateway resolves per request.
     model_usage: tuple = ()
+    # Available manual usage-reset grants (`cedar_ember.grants`), display-only.
+    limit_resets: tuple = ()
     # Prepaid credits a codex backend reported (issue #6). None = never seen
     # (any non-codex Profile, or one whose backend says nothing about them),
     # which is NOT the same as a reported balance of zero.
@@ -92,9 +99,14 @@ class ProfileRuntime:
     # retry_after_seconds.
     consecutive_unretryable_failures: int = 0
     weekly_switch_threshold: float = 98.0
-    # config.Profile.kind (oauth | api | codex). Only the Fable reservation
-    # reads it: that rule moves traffic between Claude subscriptions and never
-    # into a paid key or a GPT-answered account.
+    # Claude subscriptions only (the gateway resolves it to True for api and
+    # codex Profiles): False leaves the five-hour window out of rotation, for
+    # verified accounts with no five-hour cap. Weekly and model limits and the
+    # provider's own rejections still apply.
+    check_five_hour_limit: bool = True
+    # config.Profile.kind (oauth | api | codex). The Fable reservation and the
+    # reset-first ordering read it: both act among Claude subscriptions only,
+    # and neither moves traffic into a paid key or a GPT-answered account.
     kind: str = "oauth"
 
 
@@ -125,11 +137,13 @@ class RequestFit:
     model is spent there (an oauth model window past its weekly threshold, or
     the GPT target the request resolves to on a codex Profile reported
     unavailable). `bucket` is the request's model family as the provider
-    names it ("Fable", "Sonnet", ...), None when unknown or unrestricted.
+    names it ("Fable", "Sonnet", ...), None when unknown or unrestricted;
+    rotation also orders Claude subscriptions by that family's own reset
+    (rotation_key).
 
-    None (the common case: nothing is constrained and the body is under the
-    cheap byte floor) means "fits everywhere, room everywhere" and costs
-    nothing.
+    None (nothing is constrained, no model was read and the body is under the
+    cheap byte floor) means "fits everywhere, room everywhere, ordered by each
+    account's weekly reset" and costs nothing.
 
     Per REQUEST, not per snapshot: the facts vary with every body, so they
     cannot live on ProfileRuntime, and they are never a state transition —
@@ -210,8 +224,40 @@ def fable_spent_subscriptions(candidates: list, now: datetime) -> list:
     return [p for p in candidates if p.kind == "oauth" and model_spent(p, fable, now)]
 
 
-def _rotation_key(p: ProfileRuntime) -> tuple:
-    return (p.priority, _reset_sort_key(p))
+def model_reset_at(p: ProfileRuntime, fit: Optional[RequestFit], now: datetime) -> Optional[datetime]:
+    """The future reset timestamp governing THIS request on a Claude OAuth
+    account: the requested model family's own weekly window reset when present
+    and still in the future (e.g. Fable), else the account's overall weekly
+    reset (`resets_at_7d`) when still in the future. None for non-oauth
+    accounts or when no future weekly/model reset is known."""
+    if p.kind != "oauth":
+        return None
+    if fit is not None and fit.bucket:
+        for window in p.model_usage:
+            if same_bucket(getattr(window, "name", None), fit.bucket):
+                resets_at = getattr(window, "resets_at", None)
+                if resets_at is not None and resets_at > now:
+                    return resets_at
+    if p.resets_at_7d is not None and p.resets_at_7d > now:
+        return p.resets_at_7d
+    return None
+
+
+def _model_reset_sort_key(p: ProfileRuntime, fit: Optional[RequestFit], now: datetime) -> tuple:
+    reset_at = model_reset_at(p, fit, now)
+    return (0, reset_at) if reset_at is not None else (1, None)
+
+
+def rotation_key(p: ProfileRuntime, fit: Optional[RequestFit], now: datetime,
+                 oauth_band: Optional[int] = None) -> tuple:
+    """Rotation ordering key. Among Claude subscriptions (`kind == "oauth"`),
+    soonest reset time left for the requested model always comes first, with
+    manual `priority` only breaking ties; non-oauth accounts (api, codex) keep
+    their own priority band. `oauth_band` is the best priority among the
+    Claude subscriptions being ordered: every subscription sorts in that one
+    band against the other kinds."""
+    band = oauth_band if (p.kind == "oauth" and oauth_band is not None) else p.priority
+    return (band, _model_reset_sort_key(p, fit, now), p.priority, _reset_sort_key(p))
 
 
 def choose(pool: PoolSnapshot, now: datetime, fit: Optional[RequestFit] = None,
@@ -241,8 +287,13 @@ def choose(pool: PoolSnapshot, now: datetime, fit: Optional[RequestFit] = None,
     candidates = [p for p in eligible if fits(p, fit)]
     if not candidates:
         return RoutingDecision(profile_id=None, reason="no_profile_fits_request")
+    oauth_band = min((p.priority for p in candidates if p.kind == "oauth"), default=None)
+
+    def order(p: ProfileRuntime) -> tuple:
+        return rotation_key(p, fit, now, oauth_band)
+
     current_usable = current is not None and any(p.profile_id == current.profile_id for p in candidates)
-    roomy = sorted((p for p in candidates if has_room(p, fit)), key=_rotation_key)
+    roomy = sorted((p for p in candidates if has_room(p, fit)), key=order)
     if not roomy:
         # Degrade honestly. If no account that could serve has room for
         # this model, serving anyway gets the user the provider's own error,
@@ -250,15 +301,16 @@ def choose(pool: PoolSnapshot, now: datetime, fit: Optional[RequestFit] = None,
         # distinct so the Dashboard can say which happened.
         if current_usable:
             return RoutingDecision(profile_id=current.profile_id, reason="model_limit_no_alternative")
-        candidates.sort(key=_rotation_key)
+        candidates.sort(key=order)
         return RoutingDecision(profile_id=candidates[0].profile_id, reason="model_limit_no_alternative")
 
     substitutes = fable_spent_subscriptions(roomy, now)
 
     def settle(p: ProfileRuntime) -> ProfileRuntime:
-        # The winner under the ordinary rules first, THEN the reservation,
-        # only ever swapping one Claude subscription for another — so the
-        # user's priority between providers and billing kinds stands.
+        # The winner under the ordinary rules first (sticky, else reset-first
+        # ordering), THEN the reservation, only ever swapping one Claude
+        # subscription for another — so the user's priority between
+        # providers and billing kinds stands.
         if substitutes and reserves_fable(p, fit, now):
             return substitutes[0]
         return p
@@ -298,12 +350,15 @@ def choose_for_new_branch(pool: PoolSnapshot, now: datetime,
          Count-first makes the assignment round-robin: each account takes a
          branch before any account takes a second.
       2. priority band — decides the order WITHIN a round, so the user's
-         preference still says who is used first, second, third.
-      3. least-utilized first (`last_usage_percent`) — accounts are limited
+         preference still says who is used first, second, third. Claude
+         subscriptions share one band, as in choose().
+      3. soonest reset of the requested model's window, among Claude
+         subscriptions (`model_reset_at`), then priority.
+      4. least-utilized first (`last_usage_percent`) — accounts are limited
          by usage windows, not request count. A profile with no observation
-         yet sorts as 0.0, so a fresh account is preferred over a part-spent
-         one at the same priority.
-      4. `_reset_sort_key` — the same last resort choose() uses.
+         yet, or with its five-hour check off, sorts as 0.0, so a fresh
+         account is preferred over a part-spent one at the same priority.
+      5. `_reset_sort_key` — the same last resort choose() uses.
 
     Then the same Fable reservation choose() applies: a winner that is a
     Claude subscription with Fable room gives a non-Fable branch to the best
@@ -338,10 +393,13 @@ def choose_for_new_branch(pool: PoolSnapshot, now: datetime,
     # simply bounce it on the next request. If no account has room, place it
     # anyway and let the provider answer.
     roomy = [p for p in candidates if has_room(p, fit)] or candidates
+    oauth_band = min((p.priority for p in roomy if p.kind == "oauth"), default=None)
     roomy.sort(key=lambda p: (
         counts.get(p.profile_id, 0),
+        oauth_band if (p.kind == "oauth" and oauth_band is not None) else p.priority,
+        _model_reset_sort_key(p, fit, now),
         p.priority,
-        p.last_usage_percent if p.last_usage_percent is not None else 0.0,
+        p.last_usage_percent if p.check_five_hour_limit and p.last_usage_percent is not None else 0.0,
         _reset_sort_key(p),
         p.profile_id,  # final tie-break so equal candidates order deterministically
     ))
@@ -370,6 +428,11 @@ def observe(pool: PoolSnapshot, profile_id: str, observation: Observation, now: 
 
 def _apply(p: ProfileRuntime, observation: Observation, now: datetime) -> ProfileRuntime:
     if isinstance(observation, UsageSnapshot):
+        percent, resets_at = observation.percent, observation.resets_at
+        window_label = observation.window_label
+        if (percent is None and p.last_usage_percent is not None
+                and _window_running(p.resets_at, now)):
+            percent, resets_at, window_label = p.last_usage_percent, p.resets_at, p.window_label
         percent_7d, resets_at_7d = observation.percent_7d, observation.resets_at_7d
         window_label_7d = observation.window_label_7d
         if (percent_7d is None and p.last_usage_percent_7d is not None
@@ -386,13 +449,30 @@ def _apply(p: ProfileRuntime, observation: Observation, now: datetime) -> Profil
         # A real response carries no per-model windows (model_windows None):
         # keep the last usage read's, or every request would erase them.
         model_usage = p.model_usage if observation.model_windows is None else tuple(observation.model_windows)
-        updated = _replace(p, last_usage_percent=observation.percent, resets_at=observation.resets_at,
+        limit_resets = p.limit_resets if observation.limit_resets is None else tuple(observation.limit_resets)
+        # A read-only usage endpoint poll reports quota numbers, NOT that
+        # inference works: keep an active cooldown and its failure streak
+        # intact until the cooldown expires (still transitioning to DRAINING
+        # if a usage window is spent).
+        keep_cooldown = (
+            observation.from_usage_endpoint
+            and p.state == ProfileState.COOLDOWN
+            and p.cooldown_until is not None
+            and now < p.cooldown_until
+        )
+        updated = _replace(p, last_usage_percent=percent, resets_at=resets_at,
                             last_usage_percent_7d=percent_7d, resets_at_7d=resets_at_7d,
-                            window_label=observation.window_label, window_label_7d=window_label_7d,
+                            window_label=window_label, window_label_7d=window_label_7d,
                             model_usage=model_usage,
-                            consecutive_unretryable_failures=0)  # a success: this Profile works again
+                            limit_resets=limit_resets,
+                            consecutive_unretryable_failures=(
+                                p.consecutive_unretryable_failures if keep_cooldown else 0
+                            ))
         # Each window has its own threshold; the credit exception applies to either.
-        return _replace(updated, state=usage_state(updated, now))
+        next_state = usage_state(updated, now)
+        if keep_cooldown and next_state == ProfileState.ELIGIBLE:
+            next_state = ProfileState.COOLDOWN
+        return _replace(updated, state=next_state)
 
     if isinstance(observation, QuotaExhausted):
         # The rejection is recorded on the window that was rejected, so what
@@ -505,7 +585,7 @@ def _window_spent(percent: Optional[float], resets_at: Optional[datetime],
 def primary_spent(p: ProfileRuntime, now: datetime, threshold: Optional[float] = None) -> bool:
     """Whether the first (five-hour) usage window is at or past the threshold
     and still running."""
-    return _window_spent(p.last_usage_percent, p.resets_at,
+    return p.check_five_hour_limit and _window_spent(p.last_usage_percent, p.resets_at,
                          p.switch_threshold if threshold is None else threshold, now)
 
 
@@ -582,7 +662,7 @@ def _reset_sort_key(p: ProfileRuntime) -> tuple:
     # Profiles with a known, sooner reset are preferred (spend the one that's
     # about to refill anyway); profiles with no reset info sort last within
     # their priority band, not first.
-    return (0, p.resets_at) if p.resets_at is not None else (1, None)
+    return (0, p.resets_at) if p.check_five_hour_limit and p.resets_at is not None else (1, None)
 
 
 def _next_unretryable_streak(p: ProfileRuntime, retry_after_seconds: Optional[float]) -> int:

@@ -130,6 +130,9 @@ def test_vendored_snapshot_parses_and_carries_the_anchor_models():
     anth = [m.id for m in cat.anthropic]
     oai = [m.id for m in cat.openai]
     assert "claude-opus-5" in anth and "claude-fable-5" in anth
+    from claude_unlimited.openai_models import default_parity_rows
+    rows = default_parity_rows(cat)
+    assert next(r for r in rows if r["claude_model"].startswith("claude-fable"))["claude_model"] == "claude-fable-5-2"
     for anchor in ("gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"):
         assert anchor in oai
 

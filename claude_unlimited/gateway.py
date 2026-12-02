@@ -33,7 +33,7 @@ from typing import Callable, Iterator, Optional
 from . import activity, eco, gpt_windows, speech, connectors, notifications, oauth_credential, oauth_login, openai_bridge, openai_credential, openai_models, openai_observation, openai_translate, project_attribution, project_usage, runtime_state, secret_store, usage_history, usage_probe, usage_tracking
 from . import profiles as profile_repo
 from .config import Pool, Profile, load_pool
-from .observation import AuthInvalid, ModelWindow, ProviderUnavailable, QuotaExhausted, ShortRateLimit, Unknown, UsageSnapshot, classify
+from .observation import AuthInvalid, LimitResetGrant, ModelWindow, ProviderUnavailable, QuotaExhausted, ShortRateLimit, Unknown, UsageSnapshot, classify
 from .proxy import build_upstream_request, filter_response_headers, request_model, rewrite_model
 from .router import (
     PoolSnapshot,
@@ -53,6 +53,7 @@ from .router import (
     record_credits,
     recover_expired_cooldowns,
     reserves_fable,
+    rotation_key,
     primary_spent,
     usage_limited,
     usage_state,
@@ -244,6 +245,42 @@ def _restorable_usage_fields(persisted: Optional[dict], now: datetime) -> dict:
                                    resets_at=window_reset, active=row.get("active") is True))
     if windows:
         fields["model_usage"] = tuple(windows)
+    # Available manual usage-reset grants (`cedar_ember.grants`), dropping any
+    # whose validity window has already ended.
+    resets = []
+    for row in persisted.get("limit_resets") or ():
+        if not isinstance(row, dict):
+            continue
+        left = row.get("resets_left")
+        if isinstance(left, bool) or not isinstance(left, int) or left <= 0:
+            continue
+        ends_at = _parse(row.get("ends_at"))
+        if ends_at is not None and ends_at <= now:
+            continue
+        total = row.get("resets_total")
+        total = total if (isinstance(total, int) and not isinstance(total, bool) and total >= 0) else None
+        clears = tuple(c.strip() for c in (row.get("clears") or ()) if isinstance(c, str) and c.strip())
+        raw_kind = row.get("kind")
+        kind = raw_kind.strip() if isinstance(raw_kind, str) and raw_kind.strip() else None
+        raw_reason = row.get("unavailable_reason")
+        reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
+        resets.append(LimitResetGrant(
+            id=row.get("id", "").strip() if isinstance(row.get("id"), str) else "",
+            label=row.get("label", "").strip() if isinstance(row.get("label"), str) else "",
+            kind=kind,
+            resets_left=left,
+            resets_total=total,
+            clears=clears,
+            starts_at=_parse(row.get("starts_at")),
+            ends_at=ends_at,
+            paused=row.get("paused") is True,
+            usable_now=row.get("usable_now") is True,
+            use_requires_limit=row.get("use_requires_limit") is not False,
+            gives_back_weekly=row.get("gives_back_weekly") is True,
+            unavailable_reason=reason,
+        ))
+    if resets:
+        fields["limit_resets"] = tuple(resets)
     # Prepaid credits (issue #6). No expiry rule: unlike a usage window, a
     # balance does not refill on a clock, so the last known figure stays the
     # best answer until the backend reports a new one. Restoring it matters —
@@ -1128,6 +1165,7 @@ class Gateway:
                 restored_rt = ProfileRuntime(
                     profile_id=p.id, priority=p.priority, switch_threshold=p.switch_threshold,
                     weekly_switch_threshold=p.weekly_switch_threshold,
+                    check_five_hour_limit=(p.kind != "oauth" or p.check_five_hour_limit),
                     automatic=p.automatic,
                     state=restored_state,
                     credential_seen=p.credential_updated_at,
@@ -1155,9 +1193,11 @@ class Gateway:
             else:
                 rt = self._runtime[p.id]
                 thresholds_changed = (rt.switch_threshold != p.switch_threshold
-                                      or rt.weekly_switch_threshold != p.weekly_switch_threshold)
+                                      or rt.weekly_switch_threshold != p.weekly_switch_threshold
+                                      or rt.check_five_hour_limit != (p.kind != "oauth" or p.check_five_hour_limit))
                 rt = _replace_runtime(rt, switch_threshold=p.switch_threshold,
-                                      weekly_switch_threshold=p.weekly_switch_threshold)
+                                      weekly_switch_threshold=p.weekly_switch_threshold,
+                                      check_five_hour_limit=(p.kind != "oauth" or p.check_five_hour_limit))
                 now_utc = datetime.now(timezone.utc)
                 new_state = rt.state
                 credential_refreshed = (
@@ -1230,12 +1270,14 @@ class Gateway:
                 self._runtime[p.id] = ProfileRuntime(
                     profile_id=p.id, priority=p.priority, switch_threshold=p.switch_threshold,
                     weekly_switch_threshold=p.weekly_switch_threshold,
+                    check_five_hour_limit=(p.kind != "oauth" or p.check_five_hour_limit),
                     automatic=p.automatic, state=new_state,
                     last_usage_percent=rt.last_usage_percent, cooldown_until=rt.cooldown_until,
                     resets_at=rt.resets_at,
                     last_usage_percent_7d=rt.last_usage_percent_7d, resets_at_7d=rt.resets_at_7d,
                     window_label=rt.window_label, window_label_7d=rt.window_label_7d,
                     model_usage=rt.model_usage,   # rebuilt every poll tick; dropping it erased every read
+                    limit_resets=rt.limit_resets,
                     credential_seen=p.credential_updated_at,
                     # Must be carried over: this reconstruction runs on every
                     # _sync_snapshot call (roughly every Dashboard poll tick, not
@@ -1262,8 +1304,9 @@ class Gateway:
                         p, rt.model_usage, pool.settings, datetime.now(timezone.utc)),
                     # Configuration, re-read every tick like priority and
                     # switch_threshold. Same rebuild trap as everything above:
-                    # left out, the Fable reservation would stop seeing which
-                    # accounts are Claude subscriptions.
+                    # left out, the Fable reservation and the reset-first
+                    # ordering would stop seeing which accounts are Claude
+                    # subscriptions.
                     kind=p.kind,
                 )
         if self._current_profile_id not in live_ids:
@@ -1846,6 +1889,17 @@ class Gateway:
                         resp.connection.close()  # the first attempt's response is being discarded
                         resp, observation = retried
 
+            if resp.status == 403 and isinstance(observation, Unknown):
+                # An unrecovered HTTP 403 (e.g. an ended/suspended subscription
+                # or revoked permission) must not leave the account ELIGIBLE and
+                # trap traffic on it while healthy accounts exist. Cool it down
+                # with escalating backoff (never AUTH_INVALID: refreshing a valid
+                # OAuth token on an ended subscription succeeds and would
+                # oscillate it back to ELIGIBLE) and fail over to the next
+                # eligible account, still relaying this exact 403 if none can
+                # take it.
+                observation = ProviderUnavailable(retry_after_seconds=retry_after_seconds(resp.headers))
+
             old_rt = self._runtime.get(profile.id)
             old_state = old_rt.state if old_rt is not None else None
             with self._lock:
@@ -1940,13 +1994,15 @@ class Gateway:
                                     provider_request_id=provider_request_id(resp.headers))
                         last_network_failure = None
                         fallback_note = dict(from_profile=profile.name, from_profile_id=profile.id,
-                                             reason="transient_http_after_retries", status=resp.status,
+                                             reason=("permission_denied" if resp.status == 403
+                                                     else "transient_http_after_retries"),
+                                             status=resp.status,
                                              provider_request_id=held["provider_request_id"])
                         continue
                     resp = peeked   # too large to set aside: relay it as it is, below
                     relay_logged = True
 
-            if forced_profile_id is None and not branch_routed:
+            if forced_profile_id is None and not branch_routed and resp.status < 400:
                 # A pinned session's requests must never move the shared
                 # rotation pointer or fire a "Rotated" notification — other
                 # concurrent terminals may be relying on normal rotation at
@@ -2195,6 +2251,8 @@ class Gateway:
 
         codex_headers = _filter_openai_headers(result.headers)
         observation = openai_observation.classify(result.status, codex_headers, now)
+        if result.status == 403 and isinstance(observation, Unknown):
+            observation = ProviderUnavailable(retry_after_seconds=retry_after_seconds(result.headers))
         # Credits ride along on both 200s and 429s and never decide a state on
         # their own, so they are recorded before the observation is folded in:
         # the QuotaExhausted branch in router._apply reads credits_has to
@@ -2239,9 +2297,24 @@ class Gateway:
                 activity.record("rotation", f"{profile.name} hit its quota", meta="rotating to next eligible profile")
                 return None
 
+        if result.status == 403 and isinstance(observation, ProviderUnavailable) and forced_profile_id is None:
+            with self._lock:
+                has_alternative = any(
+                    rt.state == ProfileState.ELIGIBLE and rt.automatic and rt.profile_id != profile.id
+                    for rt in self._runtime.values()
+                )
+                if has_alternative:
+                    self._mark_profile_idle(profile.id)
+            if has_alternative:
+                activity.record("error", f"{profile.name} — HTTP 403; account cooled down",
+                                 meta="rotating to next eligible profile")
+                return None
+
         # Same rule as the oauth/api path: a pinned OR branch-routed request
-        # speaks for one terminal/branch, never for the shared pointer.
-        if forced_profile_id is None and not branch_routed:
+        # speaks for one terminal/branch, never for the shared pointer. And an
+        # HTTP error must never move the sticky rotation pointer, or a model
+        # lane's, onto a failing account.
+        if forced_profile_id is None and not branch_routed and result.status < 400:
             self._commit_route(pool, profile, reason, route or _Route(), previous_profile_id, result.status)
 
         project_id = None
@@ -3016,6 +3089,24 @@ class Gateway:
                          "active": w.active}
                         for w in rt.model_usage
                     ],
+                    "limit_resets": [
+                        {
+                            "id": g.id,
+                            "label": g.label,
+                            "kind": g.kind,
+                            "resets_left": g.resets_left,
+                            "resets_total": g.resets_total,
+                            "clears": list(g.clears),
+                            "starts_at": g.starts_at.isoformat() if g.starts_at else None,
+                            "ends_at": g.ends_at.isoformat() if g.ends_at else None,
+                            "paused": g.paused,
+                            "usable_now": g.usable_now,
+                            "use_requires_limit": g.use_requires_limit,
+                            "gives_back_weekly": g.gives_back_weekly,
+                            "unavailable_reason": g.unavailable_reason,
+                        }
+                        for g in rt.limit_resets
+                    ],
                     # Restored so a restart doesn't silently present a Profile
                     # as healthy when it is not. See _restorable_state_fields
                     # for which states survive and which are re-derived.
@@ -3235,15 +3326,17 @@ class Gateway:
                       if rt.state == ProfileState.ELIGIBLE and rt.automatic]
         if not candidates:
             return snapshot
-        preferred = min(candidates, key=lambda rt: rt.priority)
+        now = datetime.now(timezone.utc)
+        oauth_band = min((rt.priority for rt in candidates if rt.kind == "oauth"), default=None)
+        preferred = min(candidates, key=lambda rt: rotation_key(rt, None, now, oauth_band))
         if preferred.profile_id == current_id:
             return snapshot
-        # Only ever move UP the priority order. If the pool is on the fallback
+        # Only ever move UP the rotation order. If the pool is on the fallback
         # because the preferred account is spent, the preferred one is not a
         # candidate at all and this does nothing; if the current account is
         # simply the higher-priority one already, there is nothing to return
         # to.
-        if current is not None and preferred.priority >= current.priority:
+        if current is not None and rotation_key(preferred, None, now, oauth_band) >= rotation_key(current, None, now, oauth_band):
             return snapshot
         idle_for = self._seconds_since_last_activity_locked()
         if idle_for is not None and idle_for < self._RETURN_TO_PREFERRED_IDLE_SECONDS:
@@ -3722,6 +3815,7 @@ class Gateway:
                 rt = ProfileRuntime(profile_id=p.id, priority=p.priority,
                                     switch_threshold=p.switch_threshold, automatic=p.automatic,
                                     weekly_switch_threshold=p.weekly_switch_threshold,
+                                    check_five_hour_limit=(p.kind != "oauth" or p.check_five_hour_limit),
                                     state=ProfileState.ELIGIBLE, kind=p.kind)
             if rt.state == ProfileState.DISABLED or not p.enabled:
                 continue

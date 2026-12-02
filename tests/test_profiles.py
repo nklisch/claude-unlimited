@@ -516,3 +516,36 @@ def test_the_retired_fable_switch_is_dropped_from_an_update(fake_store):
     updated = profiles.update_profile(a.id, leave_on_fable_limit=True, name="Claude 2")
     assert updated.name == "Claude 2"
     assert not hasattr(updated, "leave_on_fable_limit")
+
+
+def test_five_hour_check_defaults_and_round_trips_per_account(fake_store):
+    from claude_unlimited.config import load_pool
+    first = profiles.create_profile(name="Verified", kind="oauth", credential="test-token-long", account_uuid="u1")
+    second = profiles.create_profile(name="Other", kind="oauth", credential="test-token-other", account_uuid="u2")
+    assert first.check_five_hour_limit is True
+    profiles.update_profile(first.id, check_five_hour_limit=False)
+    pool = load_pool()
+    assert pool.get(first.id).check_five_hour_limit is False
+    assert pool.get(second.id).check_five_hour_limit is True
+    profiles.update_profile(first.id, check_five_hour_limit=True)
+    assert load_pool().get(first.id).check_five_hour_limit is True
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "false", [], {}])
+def test_five_hour_check_requires_boolean(fake_store, value):
+    with pytest.raises(profiles.ValidationError, match="check_five_hour_limit"):
+        profiles.create_profile(name="X", kind="oauth", credential="test-token-long", account_uuid="u1",
+                                check_five_hour_limit=value)
+    p = profiles.create_profile(name="X", kind="oauth", credential="test-token-long", account_uuid="u1")
+    with pytest.raises(profiles.ValidationError, match="check_five_hour_limit"):
+        profiles.update_profile(p.id, check_five_hour_limit=value)
+
+
+def test_legacy_config_keeps_five_hour_check_enabled(fake_store):
+    import json
+    from claude_unlimited.config import CONFIG_FILE, load_pool
+    profiles.create_profile(name="Legacy", kind="oauth", credential="test-token-long", account_uuid="u1")
+    data = json.loads(CONFIG_FILE.read_text())
+    data["profiles"][0].pop("check_five_hour_limit")
+    CONFIG_FILE.write_text(json.dumps(data))
+    assert load_pool().profiles[0].check_five_hour_limit is True

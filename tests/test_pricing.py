@@ -29,6 +29,17 @@ def test_find_price_matches_bare_model_id():
     assert price.prefix == "claude-sonnet-5"
 
 
+def test_fable_52_uses_its_own_rates(vendored_catalogue):
+    for catalogue in (None, vendored_catalogue):
+        price = pricing.find_price("claude-fable-5-2", catalogue=catalogue)
+        assert price.prefix == "claude-fable-5-2"
+        assert price.input_per_mtok == pytest.approx(8)
+        assert price.output_per_mtok == pytest.approx(40)
+        assert price.cache_write_5m_per_mtok == pytest.approx(10)
+        assert price.cache_write_1h_per_mtok == pytest.approx(16)
+        assert price.cache_read_per_mtok == pytest.approx(0.20)
+
+
 def test_find_price_prefers_longest_matching_prefix():
     # "claude-opus-4-8..." must not match the shorter "claude-opus-4" entry.
     price = pricing.find_price("claude-opus-4-8-20260101")

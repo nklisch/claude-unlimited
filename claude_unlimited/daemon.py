@@ -302,6 +302,97 @@ def _window_label_for_display(p, runtime, label_attr: str, resets_attr: str):
 
 _CLIENT_VERSION_CACHE: dict = {}
 _CLIENT_VERSION_TTL_SECONDS = 300.0
+_ORG_UUID_CACHE: dict[tuple[str, Optional[str]], str] = {}
+_ORG_UUID_CACHE_LOCK = threading.Lock()
+
+
+def _resolve_org_uuid(profile, access_token: str) -> str:
+    cache_key = (profile.id, profile.account_uuid)
+    with _ORG_UUID_CACHE_LOCK:
+        cached = _ORG_UUID_CACHE.get(cache_key)
+    if cached:
+        return cached
+    account = anthropic_oauth.fetch_account_profile(access_token)
+    if not account.org_uuid:
+        raise anthropic_oauth.ProfileLookupError(
+            "Anthropic's profile response had no organization.uuid — cannot apply a usage reset."
+        )
+    with _ORG_UUID_CACHE_LOCK:
+        _ORG_UUID_CACHE[cache_key] = account.org_uuid
+    return account.org_uuid
+
+
+def _apply_profile_limit_reset(profile, *, grant_id: str,
+                               program: str = usage_probe.LIMIT_RESET_PROGRAM_DEFAULT) -> tuple[int, dict]:
+    """Applies one explicitly confirmed manual usage-reset grant (`cedar_ember`)
+    for a Claude OAuth profile and refreshes its usage readout immediately."""
+    stored = profile_repo.secret_store.get_token(profile.id)
+    if not stored:
+        return 400, {"ok": False, "error": "missing_credential",
+                     "message": "No stored credential for this profile."}
+    access_token = _gateway._maybe_refresh_credential(profile, stored)
+    try:
+        org_uuid = _resolve_org_uuid(profile, access_token)
+    except anthropic_oauth.ProfileLookupError as exc:
+        activity.record("error", f"Couldn't resolve organization for {profile.name} before limit reset",
+                         meta=str(exc))
+        return 502, {"ok": False, "error": "org_lookup_failed", "message": str(exc)}
+
+    try:
+        claim = usage_probe.apply_anthropic_limit_reset(
+            access_token, org_uuid=org_uuid, grant_id=grant_id, program=program,
+        )
+    except ValueError as exc:
+        return 400, {"ok": False, "error": "invalid_request", "message": str(exc)}
+
+    if claim.ok:
+        cleared_note = f", cleared={','.join(claim.cleared)}" if claim.cleared else ""
+        activity.record("session", f"Applied usage reset on {profile.name}",
+                         meta=f"program={program}, grant={grant_id}{cleared_note}")
+    else:
+        meta_parts = [f"program={program}", f"grant={grant_id}", f"result={claim.result}"]
+        if claim.reason:
+            meta_parts.append(f"reason={claim.reason}")
+        activity.record("error", f"Usage reset on {profile.name}: {claim.result}",
+                         meta=", ".join(meta_parts))
+
+    # Best-effort immediate usage refresh whenever Anthropic answered over HTTP,
+    # so the Dashboard reflects updated bars and remaining grant counts right away.
+    if claim.status is not None and claim.result != "auth_error":
+        try:
+            refreshed = usage_probe.fetch_anthropic_usage(access_token)
+            if refreshed.status == 200 and refreshed.headers:
+                _record_ping(
+                    profile,
+                    {"status": 200, "headers": refreshed.headers},
+                    model_windows=refreshed.model_windows,
+                    limit_resets=refreshed.limit_resets,
+                    from_usage_endpoint=True,
+                )
+        except Exception:  # noqa: BLE001 - never mask the claim outcome
+            pass
+
+    fresh = next((p for p in profile_repo.list_profiles() if p.id == profile.id), None)
+    runtime = _gateway.runtime_snapshot().get(profile.id)
+    payload = {
+        "ok": claim.ok,
+        "status": claim.status,
+        "result": claim.result,
+        "reason": claim.reason,
+        "resets_left": claim.resets_left,
+        "cleared": list(claim.cleared),
+        "weekly_resets_at": claim.weekly_resets_at,
+        "cooldown_until": claim.cooldown_until,
+        "message": claim.message,
+        "profile": _profile_to_public_dict(fresh or profile, runtime),
+    }
+    if claim.result == "rate_limited":
+        return 429, payload
+    if claim.result == "auth_error":
+        return (claim.status if claim.status in (401, 403) else 401), payload
+    if claim.status is None or claim.result == "error":
+        return 502, payload
+    return 200, payload
 
 
 def _cached_client_version():
@@ -380,6 +471,7 @@ def _profile_to_public_dict(p, runtime=None, usage=None, in_use_now=False) -> di
         "priority": p.priority,
         "switch_threshold": p.switch_threshold,
         "weekly_switch_threshold": p.weekly_switch_threshold,
+        "check_five_hour_limit": p.check_five_hour_limit,
         "enabled": p.enabled,
         "automatic": p.automatic,
         "default_model": p.default_model,
@@ -414,6 +506,25 @@ def _profile_to_public_dict(p, runtime=None, usage=None, in_use_now=False) -> di
              "resets_at": w.resets_at.isoformat() if w.resets_at else None,
              "active": w.active}
             for w in (runtime.model_usage if runtime is not None else ())
+        ],
+        "limit_resets": [
+            {
+                "id": g.id,
+                "label": g.label,
+                "kind": g.kind,
+                "resets_left": g.resets_left,
+                "resets_total": g.resets_total,
+                "clears": list(g.clears),
+                "starts_at": g.starts_at.isoformat() if g.starts_at else None,
+                "ends_at": g.ends_at.isoformat() if g.ends_at else None,
+                "paused": g.paused,
+                "usable_now": g.usable_now,
+                "use_requires_limit": g.use_requires_limit,
+                "gives_back_weekly": g.gives_back_weekly,
+                "unavailable_reason": g.unavailable_reason,
+            }
+            for g in (runtime.limit_resets if runtime is not None else ())
+            if g.resets_left > 0 and (g.ends_at is None or g.ends_at > datetime.now(timezone.utc))
         ],
         # Prepaid Codex credits (issue #6). `credits_has` is None until a
         # response has said anything about them — which is every oauth and api
@@ -1415,6 +1526,44 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if path.startswith("/api/profiles/") and path.endswith("/limit-reset"):
+            profile_id = path.removeprefix("/api/profiles/").removesuffix("/limit-reset")
+            profile = next((p for p in profile_repo.list_profiles() if p.id == profile_id), None)
+            if profile is None:
+                self._send_json(404, {"ok": False, "error": "not_found", "message": "No such profile."})
+                return
+            if profile.kind != "oauth":
+                self._send_json(400, {"ok": False, "error": "unsupported_profile",
+                                       "message": "Manual usage resets are only supported for Claude OAuth accounts."})
+                return
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": "bad_request", "message": str(exc)})
+                return
+            if body.get("confirmed") is not True:
+                self._send_json(400, {
+                    "ok": False,
+                    "error": "confirmation_required",
+                    "message": "Explicit confirmation (confirmed: true) is required to apply a usage reset.",
+                })
+                return
+            grant_id = body.get("grant_id")
+            if not isinstance(grant_id, str) or not usage_probe._GRANT_ID_RE.match(grant_id.strip()):
+                self._send_json(400, {"ok": False, "error": "invalid_grant_id",
+                                       "message": "A valid grant_id is required."})
+                return
+            program = body.get("program", usage_probe.LIMIT_RESET_PROGRAM_DEFAULT)
+            if not isinstance(program, str) or not usage_probe._GRANT_ID_RE.match(program.strip()):
+                self._send_json(400, {"ok": False, "error": "invalid_program",
+                                       "message": "A valid reset program is required."})
+                return
+            http_status, payload = _apply_profile_limit_reset(
+                profile, grant_id=grant_id.strip(), program=program.strip(),
+            )
+            self._send_json(http_status, payload)
+            return
+
         if path.startswith("/api/profiles/") and path.endswith("/test"):
             profile_id = path.removeprefix("/api/profiles/").removesuffix("/test")
             try:
@@ -1971,7 +2120,7 @@ def _should_prime_after_update(before, after) -> bool:
     return _is_rotation_candidate(after) and not _is_rotation_candidate(before)
 
 
-def _record_ping(profile, result: dict, model_windows=None) -> None:
+def _record_ping(profile, result: dict, model_windows=None, *, from_usage_endpoint: bool = False, limit_resets=None) -> None:
     """Feeds a one-off ping's response into the same usage pipeline a real
     request goes through, so the Dashboard reflects it immediately.
 
@@ -2018,11 +2167,20 @@ def _record_ping(profile, result: dict, model_windows=None) -> None:
         # credential from the Dashboard.)
         if not isinstance(observation, (UsageSnapshot, AuthInvalid, QuotaExhausted)):
             return
-        if model_windows is not None and isinstance(observation, UsageSnapshot):
-            # The one place the header analogy breaks: per-model windows have
-            # no header form, so a usage read attaches them here.
+        if isinstance(observation, UsageSnapshot) and (model_windows is not None or limit_resets is not None or from_usage_endpoint):
+            # The one place the header analogy breaks: per-model windows and
+            # manual reset grants have no header form, so a usage read attaches
+            # them here — and marks that this came from a read-only usage poll
+            # rather than inference.
             from dataclasses import replace as _replace_snapshot
-            observation = _replace_snapshot(observation, model_windows=tuple(model_windows))
+            changes = {}
+            if model_windows is not None:
+                changes["model_windows"] = tuple(model_windows)
+            if limit_resets is not None:
+                changes["limit_resets"] = tuple(limit_resets)
+            if from_usage_endpoint:
+                changes["from_usage_endpoint"] = True
+            observation = _replace_snapshot(observation, **changes)
 
         with _gateway._lock:
             _gateway._observe(profile.id, observation, now)
@@ -2228,7 +2386,9 @@ def _probe_usage(profile) -> None:
     message = _usage_probe.record(profile.id, provider, result)
     if result.status == 200 and result.headers:
         _record_ping(profile, {"status": 200, "headers": result.headers},
-                     model_windows=result.model_windows)
+                     model_windows=result.model_windows,
+                     limit_resets=result.limit_resets,
+                     from_usage_endpoint=True)
     if message:
         activity.record("error", f"{profile.name} — usage check paused", meta=message)
 

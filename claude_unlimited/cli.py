@@ -356,33 +356,9 @@ def _prompt_profile_choice(profiles: list):
     return None
 
 
-# Claude Code's `/model` picker is built entirely client-side from these env
-# vars and never asks the proxy what models exist, so a codex-pinned session
-# has to relabel the picker itself or it keeps offering Claude names for
-# models actually served by OpenAI.
-#
-# A tier needs its *_MODEL set for the entry to appear at all; _NAME and
-# _DESCRIPTION are what show in the list. The ids stay Anthropic-shaped
-# because openai_models.map_model() is keyed on them; the label is where the
-# backing model is surfaced.
-# These MUST be the same ids Claude Code uses as each tier's native default,
-# or our override lands as an EXTRA picker entry beside the native one instead
-# of replacing it (v2.1.263 showed both a relabelled Fable and a native "Fable
-# 5.1"). Read out of the binary's model table (2.1.280, where the opus tier
-# moved from claude-opus-5 to claude-opus-5-5): fable->claude-fable-5-1,
-# opus->claude-opus-5-5, sonnet->claude-sonnet-5, haiku->claude-haiku-4-5. This
-# is upstream-coupled — see the "Claude Code upstream watch" note; a Claude
-# Code release that moves a tier default can reintroduce the duplicate.
-_MODEL_TIER_IDS = {
-    "FABLE": "claude-fable-5-1",
-    "OPUS": "claude-opus-5-5",
-    "SONNET": "claude-sonnet-5",
-    "HAIKU": "claude-haiku-4-5",
-}
-
-# Each tier's family prefix — a saved parity row is matched to a tier by family
-# (not exact id), so a row saved with a dated or point-release id still labels
-# the right picker slot instead of silently falling back to a stale literal.
+# Native Claude-only sessions keep Claude Code's own model aliases and picker.
+# Codex-capable sessions add backing-model labels; their ids and names come
+# from the same parity list as the dashboard, never a second version table.
 _MODEL_TIER_FAMILY = {
     "FABLE": "claude-fable",
     "OPUS": "claude-opus",
@@ -391,136 +367,82 @@ _MODEL_TIER_FAMILY = {
 }
 
 
-def _tier_live_label(live: dict, tier_id: str, family: str):
-    """The (name, effort) from the live parity list for a tier: exact id, then
-    dated/undated base id, then family prefix. None if the list has no row for
-    this family (the user removed it)."""
-    from .model_catalogue import base_id
-    if tier_id in live:
-        return live[tier_id]
-    base = base_id(tier_id)
-    for claude_id, value in live.items():
-        if base_id(claude_id) == base:
-            return value
-    for claude_id, value in live.items():
-        if base_id(claude_id).lower().startswith(family):
-            return value
-    return None
+def _fetch_parity_labels(host: str, port: int, timeout: float = 2.0) -> dict:
+    """Read picker ids and labels locally, independent of the active provider.
 
-# OFFLINE FALLBACK ONLY. The live labels are derived per launch from the
-# daemon's own parity map (_fetch_parity_labels -> GET /v1/models), so they
-# always name the model that will really serve and never go stale. These
-# literals are used only when that fetch fails, and are deliberately in the
-# same `<Claude tier> | <GPT model>` shape the live path produces so the
-# picker reads identically either way.
-#
-# Pinned to a codex Profile: every request this session makes is served by
-# OpenAI, so name the real backing model outright.
-_CODEX_MODEL_LABELS = {
-    "FABLE": ("Fable 5.1 | GPT-6 Astra", "Served by Codex · reasoning: high"),
-    "OPUS": ("Opus 5.5 | GPT-5.6 Terra", "Served by Codex · reasoning: high"),
-    "SONNET": ("Sonnet 5 | GPT-5.6 Terra", "Served by Codex · reasoning: medium"),
-    "HAIKU": ("Haiku 4.5 | GPT-5.6 Luna", "Served by Codex · reasoning: low"),
-}
-
-# Rotated across a pool that mixes providers: which provider serves a given
-# request is decided per request and shifts as quotas move, while the picker
-# is read once at launch and never updated. Naming BOTH models a tier maps
-# to stays accurate whichever one serves, and still says what is being
-# picked; a provider-neutral tier word would name no model at all.
-_MIXED_MODEL_LABELS = {
-    "FABLE": ("Fable 5.1 | GPT-6 Astra", "Whichever account is active · Codex reasoning: high"),
-    "OPUS": ("Opus 5.5 | GPT-5.6 Terra", "Whichever account is active · Codex reasoning: high"),
-    "SONNET": ("Sonnet 5 | GPT-5.6 Terra", "Whichever account is active · Codex reasoning: medium"),
-    "HAIKU": ("Haiku 4.5 | GPT-5.6 Luna", "Whichever account is active · Codex reasoning: low"),
-}
-
-
-def _fetch_parity_labels(host: str, port: int, token: str, timeout: float = 2.0) -> dict:
-    """`{claude_id: (name, effort)}` from the daemon's own parity list.
-
-    GET /v1/models returns exactly the `<Claude tier> | <GPT model> · <effort>`
-    display names the Models table shows, computed from the live catalogue, so
-    the picker names the model that will really serve and never goes stale (the
-    hand-kept literals said GPT-5.6 Sol long after the map moved to GPT-6
-    Astra). Best-effort: any failure returns {} and the caller falls back to
-    the offline literals. `name` keeps the full `Claude X | GPT Y` — dropping
-    the effort tail, which moves to the picker's description line."""
-    out: dict = {}
+    The dashboard endpoint always describes the pool's real mapping. In
+    contrast, /v1/models can relay to Anthropic and return native names with
+    no Codex mapping. Failures use the persisted catalog and configuration.
+    """
+    from .model_catalogue import display_name_for
+    from .openai_models import apply_claude_effort
     try:
-        req = urllib.request.Request(
-            f"http://{host}:{port}/v1/models",
-            headers={"Authorization": f"Bearer {token}", "x-api-key": token})
+        req = urllib.request.Request(f"http://{host}:{port}/api/codex/model-map")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read())
-        for entry in data.get("data", []):
-            mid = entry.get("id")
-            disp = entry.get("display_name") or ""
-            if not mid or "|" not in disp:
-                continue
-            name, _, effort = disp.rpartition(" · ")
-            out[mid] = (name or disp, effort)
+        out = {}
+        for row in data["mapping"]:
+            name = row["claude_label"].removeprefix("Claude ")
+            applied = apply_claude_effort(row["claude_model"], row.get("claude_effort"))
+            if applied:
+                name += f" (effort {applied})"
+            out[row["claude_model"]] = (
+                f"{name} | {display_name_for(row['openai_model'])}", row["reasoning_effort"])
+        return out
     except Exception:
-        pass
+        return {}
+
+
+def _offline_parity_labels() -> dict:
+    """The same labels from cached/package data, with no provider requests."""
+    from . import model_catalogue, openai_models
+    catalogue = model_catalogue._load_offline()
+    try:
+        parity = load_pool().settings.model_parity
+    except (OSError, ValueError):
+        parity = None
+    out = {}
+    for model_id, display_name in openai_models.advertised_models(parity, catalogue):
+        name, _, effort = display_name.rpartition(" · ")
+        out[model_id] = (name.removeprefix("Claude "), effort)
     return out
 
 
 def _apply_model_labels(forced_profile, enabled_profiles=None,
                         host=None, port=None, token=None) -> None:
-    """Relabel Claude Code's `/model` picker to match what will really serve.
+    """Leave native Claude selection alone; label Codex-capable sessions.
 
-    The picker is built entirely client-side from these env vars, read once
-    when claude starts, and the proxy is never consulted. The labels are
-    therefore fixed for the life of the process and cannot track rotation.
-
-    Three cases:
-      * pinned to codex -> the `<Claude tier> | <GPT model>` the request will
-        actually be translated to; the pin holds for the whole session (a
-        pinned request that can't be served errors rather than rotating), so
-        these stay true.
-      * pinned to claude/api, or a pool with no codex Profile -> leave Claude
-        Code's native labels alone.
-      * rotated across a mixed pool -> name both the Claude tier and the GPT
-        model it maps to, since either provider may serve a given request.
-
-    Live values come from the daemon's parity map (GET /v1/models, now exactly
-    the user's saved parity list) when reachable, so the picker matches the
-    Models table; the module literals are the offline fallback. A tier the
-    user has REMOVED from the parity list gets no label — its env stays unset
-    so the picker doesn't resurrect a stale default. Never overrides a value
-    already set in the environment.
-
-    The env mechanism has only four tier slots (FABLE/OPUS/SONNET/HAIKU); a
-    parity list with extra rows advertises them via /v1/models but Claude
-    Code's picker can relabel at most these four — see the README note."""
-    kind = getattr(forced_profile, "kind", None)
-    if forced_profile is not None:
-        labels = _CODEX_MODEL_LABELS if kind == "codex" else None
-        codex_pinned = kind == "codex"
-    else:
-        has_codex = any(getattr(p, "kind", None) == "codex" for p in (enabled_profiles or []))
-        # An all-Claude pool never mislabels anything; leave it native.
-        labels = _MIXED_MODEL_LABELS if has_codex else None
-        codex_pinned = False
-    if labels is None:
+    Select the newest saved model in each family by version, not catalog
+    price or row order. Unset parity uses the catalog's newest family heads,
+    so catalog refreshes automatically reach the next launch. Explicit saved
+    rows and environment overrides remain deliberate pins. Neither a session
+    default nor an alias is replaced with a fixed version on disk.
+    """
+    from .model_catalogue import base_id
+    codex_pinned = getattr(forced_profile, "kind", None) == "codex"
+    has_codex = any(getattr(p, "kind", None) == "codex" for p in (enabled_profiles or []))
+    if not codex_pinned and (forced_profile is not None or not has_codex):
         return
 
-    live = _fetch_parity_labels(host, port, token) if (host and port and token) else {}
-    for tier, (fallback_name, fallback_desc) in labels.items():
-        tier_id = _MODEL_TIER_IDS[tier]
-        match = _tier_live_label(live, tier_id, _MODEL_TIER_FAMILY[tier]) if live else None
-        if match is not None:
-            name, effort = match
-            lead = "Served by Codex" if codex_pinned else "Whichever account is active · Codex"
-            description = f"{lead} · reasoning: {effort}" if effort else lead
-        elif live:
-            # Fetch succeeded but the user's parity list has no row for this
-            # family — they removed it; leave the tier unlabelled.
+    live = _fetch_parity_labels(host, port) if (host and port) else {}
+    if not live:
+        live = _offline_parity_labels()
+    lead = "Served by Codex" if codex_pinned else "Whichever account is active · Codex"
+    for tier, family in _MODEL_TIER_FAMILY.items():
+        members = [mid for mid in live if mid.lower().startswith(family + "-")]
+        if not members:
             continue
-        else:
-            name, description = fallback_name, fallback_desc  # daemon unreachable: offline literals
-        for suffix, value in (("", tier_id), ("_NAME", name), ("_DESCRIPTION", description)):
-            os.environ.setdefault(f"ANTHROPIC_DEFAULT_{tier}_MODEL{suffix}", value)
+        model_id = max(members, key=lambda mid: updater.parse_version(
+            base_id(mid)[len(family) + 1:]))
+        # A caller's explicit id can name a different model. Do not attach the
+        # latest model's label to it.
+        selected = os.environ.setdefault(f"ANTHROPIC_DEFAULT_{tier}_MODEL", model_id)
+        if selected not in live:
+            continue
+        name, effort = live[selected]
+        description = f"{lead} · reasoning: {effort}" if effort else lead
+        os.environ.setdefault(f"ANTHROPIC_DEFAULT_{tier}_MODEL_NAME", name)
+        os.environ.setdefault(f"ANTHROPIC_DEFAULT_{tier}_MODEL_DESCRIPTION", description)
 
 
 def _user_already_has_a_status_line() -> bool:
@@ -967,12 +889,10 @@ def _apply_one_million_context(pool, enabled_profiles, forced_profile) -> None:
         # gateway cap, it does not give Haiku or Sonnet 4.6 a window they
         # never had. Claiming a flat "1M enabled" would be wrong on exactly
         # the models a user is most likely to be running.
-        if reason == "forced_1m":
-            print("Full context window forced for this session — 1M on the models that have it "
-                  "(Sonnet 5, Opus 4.7/4.8/5, Fable 5/5.1, Mythos 5/5.1), whatever the route.")
-        else:
-            print("Full context window enabled for this session — 1M on the models that have it "
-                  "(Sonnet 5, Opus 4.7/4.8/5, Fable 5/5.1, Mythos 5/5.1).")
+        language = getattr(getattr(pool, "settings", None), "language", "en")
+        strings = i18n.load_locale(language)
+        key = "cli.context.forced" if reason == "forced_1m" else "cli.context.enabled"
+        print(strings[key])
         for line in _codex_guard_lines(pool, enabled_profiles, forced_profile):
             print(line)
         return

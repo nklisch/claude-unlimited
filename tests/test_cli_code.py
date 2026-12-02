@@ -1,4 +1,29 @@
+import pytest
 
+
+@pytest.fixture(autouse=True)
+def offline_picker(monkeypatch):
+    from claude_unlimited import cli
+    original = cli._offline_parity_labels
+    monkeypatch.setattr(cli, "_offline_parity_labels", lambda: {
+        "claude-fable-5-2": ("Fable 5.2 | GPT-5.6 Sol", "medium"),
+        "claude-opus-5-5": ("Opus 5.5 | GPT-5.6 Terra", "high"),
+        "claude-sonnet-5": ("Sonnet 5 | GPT-5.6 Terra", "medium"),
+        "claude-haiku-4-5": ("Haiku 4.5 | GPT-5.6 Luna", "low"),
+    })
+    return original
+
+
+def test_offline_labels_use_the_saved_mapping_and_catalog(monkeypatch, offline_picker):
+    import json
+    from types import SimpleNamespace
+    from claude_unlimited import cli, model_catalogue
+    catalog = model_catalogue.parse(json.loads(model_catalogue._VENDORED_FILE.read_text()))
+    monkeypatch.setattr(model_catalogue, "_load_offline", lambda: catalog)
+    monkeypatch.setattr(cli, "load_pool", lambda: SimpleNamespace(settings=SimpleNamespace(model_parity=[{
+        "claude_model": "claude-fable-5-2", "model": "gpt-6-astra", "effort": "xhigh",
+    }])))
+    assert offline_picker() == {"claude-fable-5-2": ("Fable 5.2 | GPT-6 Astra", "xhigh")}
 
 def test_codex_pinned_session_relabels_the_model_picker(monkeypatch):
     """Claude Code builds `/model` client-side from these env vars rather than
@@ -11,7 +36,7 @@ def test_codex_pinned_session_relabels_the_model_picker(monkeypatch):
         for suffix in ("", "_NAME", "_DESCRIPTION"):
             monkeypatch.delenv(f"ANTHROPIC_DEFAULT_{tier}_MODEL{suffix}", raising=False)
 
-    # No host/port/token -> the offline literal fallback (no daemon fetch).
+    # No host/port/token -> the offline catalog fallback (no daemon fetch).
     cli._apply_model_labels(Profile(id="c", name="Codex", kind="codex", priority=1,
                                      automatic=True, enabled=True), [])
 
@@ -20,7 +45,7 @@ def test_codex_pinned_session_relabels_the_model_picker(monkeypatch):
     # AND must equal Claude Code's native tier default so our override REPLACES
     # the native picker entry rather than adding a duplicate beside it.
     assert os.environ["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "claude-sonnet-5"
-    assert os.environ["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "claude-fable-5-1"
+    assert os.environ["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "claude-fable-5-2"
     assert os.environ["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "claude-haiku-4-5"
     # ...while the visible label names BOTH the Claude tier and the backing GPT.
     assert os.environ["ANTHROPIC_DEFAULT_SONNET_MODEL_NAME"] == "Sonnet 5 | GPT-5.6 Terra"
@@ -35,14 +60,34 @@ def test_non_codex_session_leaves_the_model_picker_alone(monkeypatch):
     from claude_unlimited.config import Profile
     import os
 
-    monkeypatch.delenv("ANTHROPIC_DEFAULT_SONNET_MODEL_NAME", raising=False)
+    _clear(monkeypatch)
+    monkeypatch.setattr(cli, "_fetch_parity_labels", lambda *a: pytest.fail("native picker needs no overrides"))
     cli._apply_model_labels(None, [Profile(id="a", name="A", kind="oauth", priority=1,
                                             automatic=True, enabled=True, account_uuid="u")])
     assert "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME" not in os.environ
+    assert not any(f"ANTHROPIC_DEFAULT_{tier}_MODEL" in os.environ
+                   for tier in ("FABLE", "OPUS", "SONNET", "HAIKU"))
 
     cli._apply_model_labels(Profile(id="a", name="A", kind="oauth", priority=1,
                                      automatic=True, enabled=True, account_uuid="u"), [])
     assert "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME" not in os.environ
+
+
+def test_future_family_versions_are_selected_without_a_launcher_update(monkeypatch):
+    import os
+    from claude_unlimited import cli
+    _clear(monkeypatch)
+    monkeypatch.setattr(cli, "_fetch_parity_labels", lambda *a: {
+        "claude-fable-5-2": ("Fable 5.2 | GPT-5.6 Sol", "medium"),
+        "claude-opus-5-5": ("Opus 5.5 | GPT-5.6 Terra", "high"),
+        "claude-fable-5-10": ("Fable 5.10 | GPT-5.6 Sol", "medium"),
+        "claude-opus-6": ("Opus 6 | GPT-5.6 Terra", "high"),
+    })
+    cli._apply_model_labels(None, [_p("codex")], host="127.0.0.1", port=4317, token="test-placeholder")
+    assert os.environ["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "claude-fable-5-10"
+    assert os.environ["ANTHROPIC_DEFAULT_FABLE_MODEL_NAME"] == "Fable 5.10 | GPT-5.6 Sol"
+    assert os.environ["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "claude-opus-6"
+    assert "ANTHROPIC_MODEL" not in os.environ
 
 
 def test_user_set_model_labels_are_never_overridden(monkeypatch):
@@ -86,7 +131,7 @@ def test_rotated_mixed_pool_uses_provider_neutral_labels(monkeypatch):
     assert len(set(labels)) == len(labels), labels  # every entry distinguishable
     assert all("GPT" in l for l in labels), labels  # both providers named
     # Every description must state the reasoning level that tier maps to.
-    for tier, level in (("FABLE", "high"), ("OPUS", "high"), ("SONNET", "medium"), ("HAIKU", "low")):
+    for tier, level in (("FABLE", "medium"), ("OPUS", "high"), ("SONNET", "medium"), ("HAIKU", "low")):
         assert level in os.environ[f"ANTHROPIC_DEFAULT_{tier}_MODEL_DESCRIPTION"]
     # ...and the id still has to be one map_model() understands.
     assert os.environ["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "claude-sonnet-5"
@@ -95,8 +140,8 @@ def test_rotated_mixed_pool_uses_provider_neutral_labels(monkeypatch):
 def test_codex_labels_come_from_the_live_parity_map_when_reachable(monkeypatch):
     """The picker must name whatever the catalogue actually maps a tier to
     right now (GPT-6 Astra today), not a hand-kept literal that silently went
-    stale. When the daemon is reachable the labels are derived from GET
-    /v1/models, effort split onto the description line."""
+    stale. When the daemon is reachable the labels are derived from the local
+    model map, effort split onto the description line."""
     from claude_unlimited import cli
     from claude_unlimited.config import Profile
     import os
@@ -104,7 +149,7 @@ def test_codex_labels_come_from_the_live_parity_map_when_reachable(monkeypatch):
 
     # Stand in for the daemon's parity listing.
     monkeypatch.setattr(cli, "_fetch_parity_labels", lambda *a, **k: {
-        "claude-fable-5-1": ("Fable 5.1 | GPT-6 Astra", "high"),
+        "claude-fable-5-2": ("Fable 5.2 | GPT-6 Astra", "high"),
         "claude-opus-5": ("Opus 5 | GPT-6 Astra", "high"),
         "claude-sonnet-5": ("Sonnet 5 | GPT-5.6 Terra", "medium"),
         "claude-haiku-4-5": ("Haiku 4.5 | GPT-5.6 Luna", "low"),
@@ -113,16 +158,36 @@ def test_codex_labels_come_from_the_live_parity_map_when_reachable(monkeypatch):
         Profile(id="c", name="Codex", kind="codex", priority=1, automatic=True, enabled=True),
         [], host="127.0.0.1", port=4317, token="tok")
 
-    # Live value, not the module literal (which says GPT-5.6 Terra for FABLE).
-    assert os.environ["ANTHROPIC_DEFAULT_FABLE_MODEL_NAME"] == "Fable 5.1 | GPT-6 Astra"
-    assert os.environ["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "claude-fable-5-1"
+    # The saved mapping takes precedence over the offline catalog.
+    assert os.environ["ANTHROPIC_DEFAULT_FABLE_MODEL_NAME"] == "Fable 5.2 | GPT-6 Astra"
+    assert os.environ["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "claude-fable-5-2"
     desc = os.environ["ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION"]
     assert "Served by Codex" in desc and "high" in desc, desc
 
 
-def test_parity_label_fetch_failure_falls_back_to_the_literals(monkeypatch):
+def test_parity_label_fetch_is_local_even_when_a_claude_account_is_active(monkeypatch):
+    import io
+    import json
+    from claude_unlimited import cli
+
+    def open_models(request, timeout):
+        assert request.full_url == "http://127.0.0.1:4317/api/codex/model-map"
+        return io.BytesIO(json.dumps({"mapping": [{
+            "claude_model": "claude-fable-5-2",
+            "claude_label": "Claude Fable 5.2",
+            "openai_model": "gpt-5.6-sol",
+            "reasoning_effort": "medium",
+        }]}).encode())
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", open_models)
+    assert cli._fetch_parity_labels("127.0.0.1", 4317) == {
+        "claude-fable-5-2": ("Fable 5.2 | GPT-5.6 Sol", "medium"),
+    }
+
+
+def test_parity_label_fetch_failure_falls_back_to_the_offline_catalog(monkeypatch):
     """A daemon that can't be reached must never leave the picker unlabelled —
-    the offline literals stand in, in the same `<Claude> | <GPT>` shape."""
+    the offline catalog stands in, in the same `<Claude> | <GPT>` shape."""
     from claude_unlimited import cli
     from claude_unlimited.config import Profile
     import os
@@ -268,8 +333,8 @@ def test_codex_picker_reflects_saved_list_and_unsets_removed_tiers(monkeypatch):
         Profile(id="c", name="Codex", kind="codex", priority=1, automatic=True, enabled=True),
         [], host="h", port=1, token="t")
 
-    # Fable labelled via family match; the tier id stays the native default.
-    assert os.environ["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "claude-fable-5-1"
+    # The saved version and its label stay together.
+    assert os.environ["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "claude-fable-5-1-20260101"
     assert os.environ["ANTHROPIC_DEFAULT_FABLE_MODEL_NAME"] == "Fable 5.1 | GPT-6 Astra"
     assert os.environ["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"] == "Opus 5 | GPT-5.6 Terra"
     # Sonnet and Haiku are not in the saved list -> left unset.

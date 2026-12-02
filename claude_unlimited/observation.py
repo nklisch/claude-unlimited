@@ -11,6 +11,7 @@ triggers Rotation. A bare rate-limit never does.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
@@ -31,14 +32,37 @@ class ModelWindow:
 
 
 @dataclass(frozen=True)
+class LimitResetGrant:
+    """One available manual usage-reset grant reported by Anthropic's
+    `cedar_ember` block on `/api/oauth/usage?cedar_ember=1&skip_spend=1`.
+
+    Fields are kept dynamic (raw provider strings for `kind`, `label`,
+    `clears`, and `unavailable_reason`) rather than a closed enum so any new
+    reset type or window Anthropic adds appears in the UI automatically."""
+    id: str = ""
+    label: str = ""
+    kind: Optional[str] = None
+    resets_left: int = 0
+    resets_total: Optional[int] = None
+    clears: tuple[str, ...] = ()
+    starts_at: Optional[datetime] = None
+    ends_at: Optional[datetime] = None
+    paused: bool = False
+    usable_now: bool = False
+    use_requires_limit: bool = True
+    gives_back_weekly: bool = False
+    unavailable_reason: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class UsageSnapshot:
-    percent: float
+    percent: Optional[float]
     resets_at: Optional[datetime]
     confidence: str  # "measured" | "estimated"
     percent_7d: Optional[float] = None  # the unified-7d sibling of `percent`; router.usage_state() weighs it against the switch threshold exactly as it does `percent`
     resets_at_7d: Optional[datetime] = None
-    # What the two window slots above represent. Anthropic always reports
-    # both a 5h and a 7d window, but a codex-kind Profile may report a
+    # What the two window slots above represent. Anthropic may report either
+    # or both windows, while a codex-kind Profile may report a
     # single window of some other duration (e.g. "weekly"), so the label is
     # carried rather than assumed. None means the Anthropic default of
     # 5h/7d.
@@ -48,6 +72,14 @@ class UsageSnapshot:
     # response), so whatever is already known is KEPT; a tuple, even empty,
     # comes from a usage read and replaces it.
     model_windows: Optional[tuple["ModelWindow", ...]] = None
+    # Available manual usage-reset grants (`cedar_ember.grants`), from usage
+    # endpoint reads only. None = not reported (keep existing); tuple replaces.
+    limit_resets: Optional[tuple["LimitResetGrant", ...]] = None
+    # True when this snapshot came from a read-only usage endpoint poll
+    # (/api/oauth/usage, /wham/usage) rather than a real inference response.
+    # A usage read updates quota numbers without claiming inference succeeded,
+    # so it must not clear an active cooldown or reset its backoff streak.
+    from_usage_endpoint: bool = False
 
 
 @dataclass(frozen=True)
@@ -153,16 +185,17 @@ def classify(status_code: int, headers: dict[str, str], now: datetime) -> Observ
 
 def _usage_snapshot_from_headers(headers: dict[str, str]) -> Optional[UsageSnapshot]:
     utilization = _parse_float(headers.get("anthropic-ratelimit-unified-5h-utilization"))
-    if utilization is None:
-        return None
-    percent = utilization * 100
-    resets_at = _parse_reset(headers.get("anthropic-ratelimit-unified-5h-reset"))
-
     utilization_7d = _parse_float(headers.get("anthropic-ratelimit-unified-7d-utilization"))
+    utilization = utilization if utilization is not None and math.isfinite(utilization) and utilization >= 0 else None
+    utilization_7d = utilization_7d if utilization_7d is not None and math.isfinite(utilization_7d) and utilization_7d >= 0 else None
+    if utilization is None and utilization_7d is None:
+        return None
+    percent = round(utilization * 100, 2) if utilization is not None else None
+    resets_at = _parse_reset(headers.get("anthropic-ratelimit-unified-5h-reset")) if utilization is not None else None
     percent_7d = round(utilization_7d * 100, 2) if utilization_7d is not None else None
-    resets_at_7d = _parse_reset(headers.get("anthropic-ratelimit-unified-7d-reset"))
+    resets_at_7d = _parse_reset(headers.get("anthropic-ratelimit-unified-7d-reset")) if utilization_7d is not None else None
 
-    return UsageSnapshot(percent=round(percent, 2), resets_at=resets_at, confidence="measured",
+    return UsageSnapshot(percent=percent, resets_at=resets_at, confidence="measured",
                           percent_7d=percent_7d, resets_at_7d=resets_at_7d)
 
 
