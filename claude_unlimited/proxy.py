@@ -29,6 +29,9 @@ from .config import Profile
 
 ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com"
 ANTHROPIC_VERSION_HEADER = "anthropic-version"
+# Largest inbound request body forwarded: room for large Claude Code
+# conversations and images, still bounded.
+MAX_REQUEST_BODY_BYTES = 128 * 1024 * 1024
 
 # Headers stripped from the inbound (client -> daemon) request before
 # forwarding upstream. Anything credential-shaped or hop-by-hop.
@@ -99,7 +102,7 @@ def build_upstream_request(
     it against the request's model and the per-model support gate
     (openai_models.claude_effort_for), so this module never guesses and stays
     free of a model-catalogue dependency. None = leave the body untouched."""
-    if len(inbound_body) > 128 * 1024 * 1024:  # 128MiB: room for large Claude Code conversations and images, still bounded
+    if len(inbound_body) > MAX_REQUEST_BODY_BYTES:
         raise ValueError("request body too large to proxy")
 
     headers = {k: v for k, v in inbound_headers.items() if k.lower() not in _STRIPPED_INBOUND_HEADERS}

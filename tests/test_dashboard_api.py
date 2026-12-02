@@ -288,18 +288,20 @@ def test_take_over_fable_switches_fable_and_shows_on_status(running_server):
             gw._lane_served.clear()
 
 
-def test_presence_needs_csrf_and_marks_the_user_active(running_server, monkeypatch, tmp_path):
-    import claude_unlimited.usage_probe as usage_probe
-    scheduler = usage_probe.Scheduler(state_file=tmp_path / "ups.json")
-    monkeypatch.setattr(daemon, "_usage_probe", scheduler)
+def test_presence_needs_csrf_and_counts_as_activity(running_server, monkeypatch):
+    """Real Dashboard input is activity: the first sign of it wakes the first
+    usage check. Usage is read while idle too, so presence never gates reads."""
+    from types import SimpleNamespace
+    noted = []
+    monkeypatch.setattr(daemon, "_usage_probe", SimpleNamespace(note_activity=lambda: noted.append(1) or False))
     base, token = running_server
 
     status, _ = _request(f"{base}/api/presence", "POST", {})
-    assert status == 403 and scheduler.is_active() is False
+    assert status == 403 and noted == []
 
     status, body = _request(f"{base}/api/presence", "POST", {}, headers={"X-CSRF-Token": token})
     assert status == 200 and body == {"active": True}
-    assert scheduler.is_active() is True
+    assert noted == [1]
 
 
 def test_keep_usage_fresh_is_on_by_default_round_trips_and_must_be_boolean(running_server):

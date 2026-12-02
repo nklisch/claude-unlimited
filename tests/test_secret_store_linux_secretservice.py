@@ -46,10 +46,15 @@ def test_get_token_raises_when_lookup_fails():
             backend.get_token("profile-1")
 
 
-def test_missing_secret_tool_raises_clear_error_not_a_crash():
-    with patch.object(backend.shutil, "which", return_value=None):
-        with pytest.raises(backend.SecretStoreError, match="secret-tool"):
-            backend.set_token("profile-1", "secret-token")
+def test_missing_secret_tool_still_stores_the_credential_on_disk():
+    """The disk copy is authoritative and the keyring only a best-effort
+    mirror: with no secret-tool at all, storing still succeeds and the
+    credential reads back without ever calling it."""
+    with patch.object(backend.shutil, "which", return_value=None), \
+         patch.object(backend.subprocess, "run") as mock_run:
+        backend.set_token("profile-1", "secret-token")
+        assert backend.get_token("profile-1") == "secret-token"
+    mock_run.assert_not_called()
 
 
 def test_delete_token_is_a_noop_when_secret_tool_missing():

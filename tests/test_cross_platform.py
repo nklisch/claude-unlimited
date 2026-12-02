@@ -36,7 +36,7 @@ def test_secret_store_names_the_backend_it_loaded():
     from claude_unlimited import secret_store
 
     assert secret_store.BACKEND_NAME
-    expected = {"Darwin": "macOS Keychain", "Linux": "Linux Secret Service (libsecret)",
+    expected = {"Darwin": "macOS Keychain", "Linux": "Linux credential files (disk-first, Secret Service mirror)",
                 "Windows": "Windows DPAPI"}[platform.system()]
     assert secret_store.BACKEND_NAME == expected
 

@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 import claude_unlimited.gateway as gateway_module
@@ -5,6 +7,11 @@ import claude_unlimited.notifications as notifications
 from claude_unlimited.config import Pool, Profile, Settings, save_pool
 from claude_unlimited.gateway import Gateway
 from claude_unlimited.upstream import UpstreamResponse
+
+
+# A five-hour reset still ahead of the clock, so a reading is a live window
+# (a reset already past is stale, not spent).
+RESET = str(int(time.time()) + 3 * 3600)
 
 
 class FakeConnection:
@@ -60,7 +67,7 @@ def test_rotation_fires_rotated_notification_when_enabled(pool_env, notify_calls
 
     responses = iter([
         fake_response(429, {"anthropic-ratelimit-unified-5h-status": "rejected"}),  # A exhausts
-        fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": "1787191800"}),
+        fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": RESET}),
     ])
     gw = Gateway(transport=lambda req: next(responses))
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
@@ -77,13 +84,13 @@ def test_rotation_across_two_requests_fires_rotated_notification(pool_env, notif
         Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True, switch_threshold=98.0),
     ], settings=_all_notifications_settings()))
 
-    ok_a = fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": "1787191800"})
+    ok_a = fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": RESET})
     gw = Gateway(transport=lambda req: ok_a)
     gw.handle("POST", "/v1/messages", {}, b"{}")  # first request establishes current = a
 
     responses = iter([
         fake_response(429, {"anthropic-ratelimit-unified-5h-status": "rejected"}),  # A exhausts on the second request
-        fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": "1787191800"}),
+        fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": RESET}),
     ])
     gw._transport = lambda req: next(responses)
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
@@ -99,7 +106,7 @@ def test_rotated_notification_suppressed_when_disabled(pool_env, notify_calls):
         Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True, switch_threshold=98.0),
     ], settings=settings))
 
-    ok = fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": "1787191800"})
+    ok = fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": RESET})
     gw = Gateway(transport=lambda req: ok)
     gw.handle("POST", "/v1/messages", {}, b"{}")
 
@@ -114,7 +121,7 @@ def test_no_eligible_profile_after_previous_fires_needs_attention(pool_env, noti
         Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True, switch_threshold=98.0),
     ], settings=_all_notifications_settings()))
 
-    ok = fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": "1787191800"})
+    ok = fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": RESET})
     gw = Gateway(transport=lambda req: ok)
     gw.handle("POST", "/v1/messages", {}, b"{}")
 
@@ -131,7 +138,7 @@ def test_approaching_threshold_fires_once_per_crossing(pool_env, notify_calls):
         Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True, switch_threshold=20.0),
     ], settings=_all_notifications_settings()))
 
-    near = fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.17", "anthropic-ratelimit-unified-5h-reset": "1787191800"})
+    near = fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.17", "anthropic-ratelimit-unified-5h-reset": RESET})
     gw = Gateway(transport=lambda req: near)
     gw.handle("POST", "/v1/messages", {}, b"{}")
     gw.handle("POST", "/v1/messages", {}, b"{}")  # second request at the same usage — no duplicate warning
@@ -147,7 +154,7 @@ def test_approaching_threshold_suppressed_when_disabled(pool_env, notify_calls):
         Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True, switch_threshold=20.0),
     ], settings=settings))
 
-    near = fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.17", "anthropic-ratelimit-unified-5h-reset": "1787191800"})
+    near = fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.17", "anthropic-ratelimit-unified-5h-reset": RESET})
     gw = Gateway(transport=lambda req: near)
     gw.handle("POST", "/v1/messages", {}, b"{}")
     assert notify_calls == []
@@ -164,12 +171,12 @@ def test_quota_reset_fires_when_exhausted_profile_recovers(pool_env, notify_call
     past_reset = str(int((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=1)).timestamp()))
     responses = iter([
         fake_response(429, {"anthropic-ratelimit-unified-5h-status": "rejected", "anthropic-ratelimit-unified-5h-reset": past_reset}),  # A exhausts, resets in the past
-        fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": "1787191800"}),
+        fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": RESET}),
     ])
     gw = Gateway(transport=lambda req: next(responses))
     gw.handle("POST", "/v1/messages", {}, b"{}")  # A exhausts (resets_at already in the past), B serves
 
-    ok = fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": "1787191800"})
+    ok = fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1", "anthropic-ratelimit-unified-5h-reset": RESET})
     gw._transport = lambda req: ok
     gw.handle("POST", "/v1/messages", {}, b"{}")  # A's cooldown/exhaustion window has already passed -> recovered
     assert any("quota reset" in m.lower() or "available again" in m.lower() for _, m in notify_calls)

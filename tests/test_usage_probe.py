@@ -137,58 +137,55 @@ def sched(tmp_path):
     return s
 
 
-def advance(s, seconds, active=True):
+def advance(s, seconds):
     s.clock[0] += seconds
-    if active:
-        s.note_activity()
 
 
-def test_nothing_is_read_until_someone_is_active(sched):
-    candidate = [Candidate("a", "anthropic", None)]
-    assert sched.due(candidate) == []
-    assert sched.note_activity() is True          # the first sign of life ends "idle"
+def test_accounts_are_read_while_idle_and_first_activity_wakes_a_check(sched):
+    """Reads do not wait for someone to be working: an idle pool is still
+    read about every five minutes. The first sign of activity only reports
+    itself, so the daemon can run the first check at once."""
+    candidate = [Candidate("a", "anthropic")]
     assert sched.due(candidate) == ["a"]
+    sched.record("a", "anthropic", ProbeResult(status=200, headers={"x": "1"}))
+    advance(sched, 3 * 3600)                       # hours with nobody working
+    assert sched.due(candidate) == ["a"]
+    assert sched.note_activity() is True
     assert sched.note_activity() is False
 
 
-def test_reads_stop_after_thirty_idle_minutes_and_resume_on_activity(sched):
-    candidate = [Candidate("a", "anthropic", None)]
-    sched.note_activity()
-    advance(sched, usage_probe.IDLE_AFTER_SECONDS + 1, active=False)
+def test_an_account_is_read_about_every_five_minutes_from_its_last_poll(sched):
+    """The interval runs from the account's own last endpoint read, not from
+    the last real response: passive traffic neither postpones nor hurries it."""
+    candidate = [Candidate("a", "anthropic")]
+    sched.record("a", "anthropic", ProbeResult(status=200, headers={"x": "1"}))
+    advance(sched, usage_probe.BASE_INTERVAL_SECONDS - 1)
     assert sched.due(candidate) == []
-    assert sched.note_activity() is True           # coming back is reported, so the caller checks at once
+    advance(sched, 2)
     assert sched.due(candidate) == ["a"]
 
 
-def test_an_account_is_read_every_five_to_ten_minutes_from_its_last_reading(sched):
-    sched.note_activity()
-    now = sched.clock[0]
-    assert sched.due([Candidate("a", "anthropic", now - 299)]) == []    # refreshed recently (real traffic or a read)
-    assert sched.due([Candidate("a", "anthropic", now - 601)]) == ["a"]
-    for pid in ("a", "b", "c", "d", "e", "f"):
-        assert 300 <= usage_probe.interval_for(pid, now) <= 600
-
-
 def test_at_most_two_reads_per_tick_oldest_first(sched):
-    sched.note_activity()
-    now = sched.clock[0]
-    picked = sched.due([Candidate("fresh-ish", "anthropic", now - 700),
-                        Candidate("oldest", "anthropic", now - 5000),
-                        Candidate("never", "openai", None)])
+    sched.record("oldest", "anthropic", ProbeResult(status=200, headers={"x": "1"}))
+    advance(sched, 100)
+    sched.record("fresh-ish", "anthropic", ProbeResult(status=200, headers={"x": "1"}))
+    advance(sched, usage_probe.BASE_INTERVAL_SECONDS + 1)
+    picked = sched.due([Candidate("fresh-ish", "anthropic"),
+                        Candidate("oldest", "anthropic"),
+                        Candidate("never", "openai")])
     assert picked == ["never", "oldest"]
 
 
 def test_a_rate_limit_honours_retry_after_and_rests_the_whole_provider(sched):
-    sched.note_activity()
-    everyone = [Candidate("a", "anthropic", None), Candidate("b", "anthropic", None),
-                Candidate("c", "openai", None)]
+    everyone = [Candidate("a", "anthropic"), Candidate("b", "anthropic"),
+                Candidate("c", "openai")]
     msg = sched.record("a", "anthropic", ProbeResult(status=429, retry_after=3600))
     assert "rate limited" in msg and "60 min" in msg   # Retry-After wins over the 15 min floor
     assert sched.due(everyone) == ["c"]            # the other Anthropic account waits too
     advance(sched, 3599)
     assert "a" not in sched.due(everyone)
     advance(sched, 2)
-    assert set(sched.due(everyone)) >= {"a"}
+    assert sched.due([Candidate("a", "anthropic")]) == ["a"]
 
 
 def test_repeated_rate_limits_escalate_to_a_ceiling(sched):
@@ -201,9 +198,8 @@ def test_repeated_rate_limits_escalate_to_a_ceiling(sched):
 
 
 def test_a_refused_credential_backs_off_for_hours_without_resting_the_provider(sched):
-    sched.note_activity()
     assert "HTTP 403" in sched.record("a", "anthropic", ProbeResult(status=403))
-    assert sched.due([Candidate("a", "anthropic", None), Candidate("b", "anthropic", None)]) == ["b"]
+    assert sched.due([Candidate("a", "anthropic"), Candidate("b", "anthropic")]) == ["b"]
     assert sched.record("a", "anthropic", ProbeResult(status=403)) is None   # said once, not every time
     assert sched._loaded()["profiles"]["a"]["not_before"] - sched.clock[0] == 7200
 
@@ -220,11 +216,12 @@ def test_an_unreadable_200_counts_as_a_failure_and_is_logged_on_the_third(sched)
     assert "3 times in a row" in messages[2]
 
 
-def test_backoff_survives_a_restart(sched, tmp_path):
+def test_backoff_and_the_polling_clock_survive_a_restart(sched, tmp_path):
     sched.record("a", "anthropic", ProbeResult(status=429))
+    sched.record("c", "openai", ProbeResult(status=200, headers={"x": "1"}))
     reborn = Scheduler(clock=lambda: sched.clock[0], state_file=tmp_path / "state.json")
-    reborn.note_activity()
-    assert reborn.due([Candidate("a", "anthropic", None), Candidate("b", "anthropic", None)]) == []
+    assert reborn.due([Candidate("a", "anthropic"), Candidate("b", "anthropic"),
+                       Candidate("c", "openai")]) == []
 
 
 # ---- the daemon tick ------------------------------------------------------------
@@ -268,23 +265,20 @@ def daemon_env(monkeypatch, tmp_path):
     return daemon, gw, scheduler, profile_repo
 
 
-def test_a_tick_reads_usage_into_the_dashboard_numbers_only_while_active(daemon_env, monkeypatch):
+def test_a_tick_reads_usage_into_the_dashboard_numbers_even_while_idle(daemon_env, monkeypatch):
     daemon, gw, scheduler, profile_repo = daemon_env
     p = profile_repo.create_profile(name="Max", kind="oauth", credential="sk-ant-12345678", account_uuid="u1")
     calls = []
     monkeypatch.setattr(usage_probe, "fetch_anthropic_usage", lambda token: calls.append(token) or
                         ProbeResult(status=200, headers=usage_probe.anthropic_usage_headers(ANTHROPIC_BODY)))
 
-    daemon._run_usage_probe_tick()
-    assert calls == []                              # idle: nothing sent
-
-    scheduler.note_activity()
-    daemon._run_usage_probe_tick()
+    daemon._run_usage_probe_tick()                  # nobody has been active
     assert calls == ["sk-ant-12345678"]
     assert gw.runtime_snapshot()[p.id].last_usage_percent == 46.0
 
+    gw._request_usage_recheck(p.id)                 # a recheck wakes the tick...
     daemon._run_usage_probe_tick()
-    assert len(calls) == 1                          # just read: not due again for 5-10 min
+    assert len(calls) == 1                          # ...but never bypasses the interval
 
 
 def test_a_tick_sends_nothing_when_the_setting_is_off_or_for_api_key_profiles(daemon_env, monkeypatch):
@@ -390,62 +384,22 @@ def test_a_codex_probe_carries_the_model_windows(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# The daemon side of the rejection-triggered re-read.
-#
-# A requested Profile is presented to the scheduler as "never observed", which
-# skips ONLY the interval gate. The provider pause and the per-Profile backoff
-# must still apply — the read is meant to happen sooner, not to bypass the
-# protections that stop us hammering a provider that is already pushing back.
+# A usage recheck (after a 429, a 403 or a quota rejection) only wakes the
+# existing tick. It never bypasses the interval, an account's own backoff or a
+# provider pause: the read is meant to come on time, not to hammer a provider
+# that is already pushing back.
 # ---------------------------------------------------------------------------
 
-def test_a_requested_profile_skips_the_interval_but_not_the_backoff(tmp_path):
-    from claude_unlimited import usage_probe
+def test_a_recheck_never_bypasses_a_backoff_or_a_provider_pause(daemon_env, monkeypatch):
+    daemon, gw, scheduler, profile_repo = daemon_env
+    a = profile_repo.create_profile(name="A", kind="oauth", credential="sk-ant-aaaaaaaa", account_uuid="u1")
+    profile_repo.create_profile(name="B", kind="oauth", credential="sk-ant-bbbbbbbb", account_uuid="u2")
+    calls = []
+    monkeypatch.setattr(usage_probe, "fetch_anthropic_usage",
+                        lambda token: calls.append(token) or ProbeResult(status=429, retry_after=1800))
+    daemon._run_usage_probe_tick()
+    assert calls == ["sk-ant-aaaaaaaa"]             # A's 429 rests the whole provider at once
 
-    clock = {"now": 10_000.0}
-    sched = usage_probe.Scheduler(clock=lambda: clock["now"],
-                                  state_file=tmp_path / "probe.json")
-    sched.note_activity()
-
-    just_read = clock["now"] - 5.0          # far inside the 5-10 min interval
-    normal = usage_probe.Candidate("p1", usage_probe.PROVIDER_ANTHROPIC, just_read)
-    # What _usage_probe_candidates() builds for a Profile that asked for a
-    # re-read: the same candidate with observed_at=None.
-    forced = usage_probe.Candidate("p1", usage_probe.PROVIDER_ANTHROPIC, None)
-
-    assert sched.due([normal]) == []        # interval gate holds it back
-    assert sched.due([forced]) == ["p1"]    # the request gets through
-
-    # ...but a Profile inside its own backoff stays held back even when asked
-    # for, which is the protection that must not be bypassed.
-    sched.record("p1", usage_probe.PROVIDER_ANTHROPIC,
-                 usage_probe.ProbeResult(status=429, retry_after=3600))
-    assert sched.due([forced]) == []
-
-
-def test_a_requested_profile_still_respects_the_provider_pause(tmp_path):
-    from claude_unlimited import usage_probe
-
-    clock = {"now": 20_000.0}
-    sched = usage_probe.Scheduler(clock=lambda: clock["now"],
-                                  state_file=tmp_path / "probe.json")
-    sched.note_activity()
-    forced = usage_probe.Candidate("p2", usage_probe.PROVIDER_ANTHROPIC, None)
-    assert sched.due([forced]) == ["p2"]
-
-    # A 429 pauses the whole provider; an out-of-band request must not poke it.
-    sched.record("p2", usage_probe.PROVIDER_ANTHROPIC,
-                 usage_probe.ProbeResult(status=429, retry_after=1800))
-    assert sched.due([forced]) == []
-
-
-def test_an_idle_pool_reads_nothing_even_when_asked(tmp_path):
-    """No new polling (invariant 2): the re-read rides the existing tick, and
-    that tick does not run while nobody is working."""
-    from claude_unlimited import usage_probe
-
-    clock = {"now": 30_000.0}
-    sched = usage_probe.Scheduler(clock=lambda: clock["now"],
-                                  state_file=tmp_path / "probe.json")
-    # note_activity() never called -> never active.
-    forced = usage_probe.Candidate("p3", usage_probe.PROVIDER_ANTHROPIC, None)
-    assert sched.due([forced]) == []
+    gw._request_usage_recheck(a.id)
+    daemon._run_usage_probe_tick()
+    assert calls == ["sk-ant-aaaaaaaa"]

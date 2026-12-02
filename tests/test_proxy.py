@@ -149,9 +149,12 @@ def test_user_id_json_without_account_uuid_key_passes_through_unchanged():
 
 def test_oversized_body_rejected():
     import pytest
+
+    import claude_unlimited.proxy as proxy_module
     p = oauth_profile()
     with pytest.raises(ValueError):
-        build_upstream_request(p, "tok", "POST", "/v1/messages", {}, b"x" * 21_000_000)
+        build_upstream_request(p, "tok", "POST", "/v1/messages", {},
+                               b"x" * (proxy_module.MAX_REQUEST_BODY_BYTES + 1))
 
 
 def test_request_model_reads_the_top_level_model_field():

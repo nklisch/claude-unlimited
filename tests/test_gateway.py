@@ -14,6 +14,11 @@ from claude_unlimited.router import ProfileState
 from claude_unlimited.upstream import UpstreamResponse
 
 
+# A five-hour reset still ahead of the clock, so a reading is a live window
+# (a reset already past is stale, not spent).
+RESET = str(int(time.time()) + 3 * 3600)
+
+
 class FakeConnection:
     def close(self):
         pass
@@ -50,7 +55,7 @@ def pool_env(monkeypatch, tmp_path):
 def test_single_healthy_profile_serves_request(pool_env):
     save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
     gw = Gateway(transport=lambda req: fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.4",
-                                                            "anthropic-ratelimit-unified-5h-reset": "1787191800"}))
+                                                            "anthropic-ratelimit-unified-5h-reset": RESET}))
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
     assert result.status == 200
     assert result.profile_id == "a"
@@ -77,7 +82,7 @@ def test_rotates_transparently_on_quota_exhausted_without_client_seeing_it(pool_
         if len(calls) == 1:
             return fake_response(429, {"anthropic-ratelimit-unified-5h-status": "rejected"})
         return fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.5",
-                                    "anthropic-ratelimit-unified-5h-reset": "1787191800"})
+                                    "anthropic-ratelimit-unified-5h-reset": RESET})
 
     gw = Gateway(transport=transport)
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
@@ -95,7 +100,7 @@ def test_sticky_after_success_prefers_same_profile_next_request(pool_env):
         Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
     ]))
     gw = Gateway(transport=lambda req: fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.4",
-                                                            "anthropic-ratelimit-unified-5h-reset": "1787191800"}))
+                                                            "anthropic-ratelimit-unified-5h-reset": RESET}))
     r1 = gw.handle("POST", "/v1/messages", {}, b"{}")
     r2 = gw.handle("POST", "/v1/messages", {}, b"{}")
     assert r1.profile_id == "a"
@@ -143,7 +148,7 @@ def test_used_now_stays_visible_for_the_full_grace_window_not_just_seconds(pool_
     monkeypatch.setattr(gateway_module.time, "monotonic", lambda: fake_now[0])
 
     gw = Gateway(transport=lambda req: fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1",
-                                                            "anthropic-ratelimit-unified-5h-reset": "1787191800"}))
+                                                            "anthropic-ratelimit-unified-5h-reset": RESET}))
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
     list(result.body_chunks)  # fully drain, as the server does while streaming;
                               # this triggers _wrap_with_in_flight_clear's completion
@@ -236,7 +241,7 @@ def test_transport_network_error_rotates_to_next_profile_instead_of_crashing(poo
         if len(calls) == 1:
             raise TimeoutError("upstream did not respond")  # an OSError subclass
         return fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.4",
-                                    "anthropic-ratelimit-unified-5h-reset": "1787191800"})
+                                    "anthropic-ratelimit-unified-5h-reset": RESET})
 
     gw = Gateway(transport=transport)
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
@@ -251,11 +256,11 @@ def test_transport_network_error_on_every_profile_returns_503_not_unhandled_exce
     gw = Gateway(transport=lambda req: (_ for _ in ()).throw(ConnectionRefusedError("refused")))
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
     assert result.status == 503
-    assert result.error == "no_eligible_profile"
+    assert result.error == "upstream_unreachable"   # the real failure, not "no eligible profile"
 
 
 def test_oversized_body_fails_fast_instead_of_looping_every_profile(pool_env):
-    # build_upstream_request's 20MB cap raises ValueError for ANY profile, so
+    # build_upstream_request's body cap raises ValueError for ANY profile, so
     # retrying the next one just repeats the error. Fail with a 400 immediately
     # rather than looping MAX_ROTATION_ATTEMPTS times and surfacing a
     # misleading "no eligible profile" 503.
@@ -265,7 +270,8 @@ def test_oversized_body_fails_fast_instead_of_looping_every_profile(pool_env):
     ]))
     calls = []
     gw = Gateway(transport=lambda req: (calls.append(1), fake_response(200))[1])
-    oversized_body = b"x" * 20_000_001
+    from claude_unlimited.proxy import MAX_REQUEST_BODY_BYTES
+    oversized_body = b"x" * (MAX_REQUEST_BODY_BYTES + 1)
     result = gw.handle("POST", "/v1/messages", {}, oversized_body)
     assert result.status == 400
     assert result.error == "bad_request"
@@ -290,7 +296,7 @@ def test_reauthenticating_a_profile_clears_stuck_auth_invalid_state(pool_env):
             if self.calls == 1:
                 return fake_response(401)
             return fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1",
-                                        "anthropic-ratelimit-unified-5h-reset": "1787191800"})
+                                        "anthropic-ratelimit-unified-5h-reset": RESET})
 
     transport = RejectingThenAcceptingTransport()
     gw = Gateway(transport=transport)
@@ -521,7 +527,7 @@ def test_expiring_oauth_credential_is_proactively_refreshed_before_use(pool_env,
     def transport(req):
         seen_auth_headers.append(req.headers.get("Authorization"))
         return fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1",
-                                    "anthropic-ratelimit-unified-5h-reset": "1787191800"})
+                                    "anthropic-ratelimit-unified-5h-reset": RESET})
 
     gw = Gateway(transport=transport)
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
@@ -553,7 +559,7 @@ def test_oauth_credential_with_no_known_expiry_is_never_proactively_refreshed(po
     def transport(req):
         seen_auth_headers.append(req.headers.get("Authorization"))
         return fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1",
-                                    "anthropic-ratelimit-unified-5h-reset": "1787191800"})
+                                    "anthropic-ratelimit-unified-5h-reset": RESET})
 
     gw = Gateway(transport=transport)
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
@@ -586,7 +592,7 @@ def test_fresh_oauth_blob_credential_sends_the_decoded_access_token_not_the_raw_
     def transport(req):
         seen_auth_headers.append(req.headers.get("Authorization"))
         return fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1",
-                                    "anthropic-ratelimit-unified-5h-reset": "1787191800"})
+                                    "anthropic-ratelimit-unified-5h-reset": RESET})
 
     gw = Gateway(transport=transport)
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
@@ -632,7 +638,7 @@ def test_force_active_overrides_priority_and_makes_the_profile_sticky(pool_env):
         Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
     ]))
     gw = Gateway(transport=lambda req: fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1",
-                                                            "anthropic-ratelimit-unified-5h-reset": "1787191800"}))
+                                                            "anthropic-ratelimit-unified-5h-reset": RESET}))
 
     assert gw.force_active("b") is True
     r1 = gw.handle("POST", "/v1/messages", {}, b"{}")
@@ -646,7 +652,7 @@ def test_force_active_overrides_a_draining_profile_past_its_threshold(pool_env):
     # from new selection. Take over must still make it active.
     save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True)]))
     gw = Gateway(transport=lambda req: fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.995",
-                                                            "anthropic-ratelimit-unified-5h-reset": "1787191800"}))
+                                                            "anthropic-ratelimit-unified-5h-reset": RESET}))
     gw.handle("POST", "/v1/messages", {}, b"{}")  # pushes it into DRAINING (>98% default threshold)
     assert gw.runtime_snapshot()["a"].state == gateway_module.ProfileState.DRAINING
 
@@ -689,7 +695,7 @@ def test_force_active_clears_the_previous_profiles_used_now(pool_env):
         Profile(id="b", name="B", kind="codex", priority=2, automatic=True, enabled=True),
     ]))
     gw = Gateway(transport=lambda req: fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1",
-                                                            "anthropic-ratelimit-unified-5h-reset": "1787191800"}))
+                                                            "anthropic-ratelimit-unified-5h-reset": RESET}))
     r = gw.handle("POST", "/v1/messages", {}, b"{}")  # "a" serves...
     list(r.body_chunks)  # ...drain so it moves to the grace window ("Used now")
     assert "a" in gw.in_flight_ids()
@@ -732,7 +738,7 @@ def test_forced_profile_id_always_picks_that_profile_even_when_a_lower_priority_
         Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
     ]))
     gw = Gateway(transport=lambda req: fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1",
-                                                            "anthropic-ratelimit-unified-5h-reset": "1787191800"}))
+                                                            "anthropic-ratelimit-unified-5h-reset": RESET}))
     result = gw.handle("POST", "/v1/messages", {}, b"{}", forced_profile_id="b")
     assert result.status == 200
     assert result.profile_id == "b"
@@ -748,7 +754,7 @@ def test_forced_profile_id_never_moves_the_shared_current_profile_pointer(pool_e
         Profile(id="b", name="B", kind="oauth", priority=2, automatic=True, enabled=True),
     ]))
     gw = Gateway(transport=lambda req: fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1",
-                                                            "anthropic-ratelimit-unified-5h-reset": "1787191800"}))
+                                                            "anthropic-ratelimit-unified-5h-reset": RESET}))
     gw.handle("POST", "/v1/messages", {}, b"{}")  # normal request: "a" becomes current
     assert gw.runtime_snapshot()["a"].state == gateway_module.ProfileState.ELIGIBLE
 
@@ -762,7 +768,7 @@ def test_forced_profile_id_never_moves_the_shared_current_profile_pointer(pool_e
 def test_forced_profile_id_bypasses_cooldown_and_draining_like_take_over_does(pool_env):
     save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True)]))
     gw = Gateway(transport=lambda req: fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.995",
-                                                            "anthropic-ratelimit-unified-5h-reset": "1787191800"}))
+                                                            "anthropic-ratelimit-unified-5h-reset": RESET}))
     gw.handle("POST", "/v1/messages", {}, b"{}")  # pushes "a" into DRAINING
     assert gw.runtime_snapshot()["a"].state == gateway_module.ProfileState.DRAINING
 
@@ -932,7 +938,7 @@ def test_token_threshold_has_no_effect_on_oauth_profiles(pool_env):
     usage_history.record("a", None, "claude-sonnet-5", {"input_tokens": 900, "output_tokens": 200})
 
     gw = Gateway(transport=lambda req: fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.1",
-                                                            "anthropic-ratelimit-unified-5h-reset": "1787191800"}))
+                                                            "anthropic-ratelimit-unified-5h-reset": RESET}))
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
     assert result.profile_id == "a"
 
@@ -956,7 +962,7 @@ def test_raising_switch_threshold_instantly_recovers_a_draining_oauth_profile(po
     save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True,
                                       switch_threshold=50.0)]))
     gw = Gateway(transport=lambda req: fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.6",
-                                                            "anthropic-ratelimit-unified-5h-reset": "1787191800"}))
+                                                            "anthropic-ratelimit-unified-5h-reset": RESET}))
     gw.handle("POST", "/v1/messages", {}, b"{}")  # 60% >= 50% threshold -> DRAINING
     assert gw.runtime_snapshot()["a"].state == gateway_module.ProfileState.DRAINING
 
@@ -971,7 +977,7 @@ def test_lowering_switch_threshold_below_last_usage_does_not_falsely_recover(poo
     save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", priority=1, automatic=True, enabled=True,
                                       switch_threshold=50.0)]))
     gw = Gateway(transport=lambda req: fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.6",
-                                                            "anthropic-ratelimit-unified-5h-reset": "1787191800"}))
+                                                            "anthropic-ratelimit-unified-5h-reset": RESET}))
     gw.handle("POST", "/v1/messages", {}, b"{}")
     assert gw.runtime_snapshot()["a"].state == gateway_module.ProfileState.DRAINING
 
@@ -1174,7 +1180,7 @@ def test_a_keychain_failure_cools_the_profile_down_instead_of_exhausting_it(pool
     monkeypatch.setattr(gateway_module, "secret_store", LockedForA())
     gw = Gateway(transport=lambda req: fake_response(
         200, {"anthropic-ratelimit-unified-5h-utilization": "0.1",
-              "anthropic-ratelimit-unified-5h-reset": "1787191800"}))
+              "anthropic-ratelimit-unified-5h-reset": RESET}))
 
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
     assert result.status == 200 and result.profile_id == "b"  # rotated past it
@@ -1281,7 +1287,7 @@ def test_a_malformed_upstream_response_rotates_instead_of_crashing(pool_env):
         if len(seen) == 1:
             raise http.client.BadStatusLine("\x16\x03\x01")
         return fake_response(200, {"anthropic-ratelimit-unified-5h-utilization": "0.2",
-                                    "anthropic-ratelimit-unified-5h-reset": "1787191800"})
+                                    "anthropic-ratelimit-unified-5h-reset": RESET})
 
     gw = Gateway(transport=transport)
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
@@ -1569,7 +1575,9 @@ def test_a_pool_that_is_merely_unreachable_is_not_reported_as_exhausted(pool_env
     save_pool(Pool(profiles=[Profile(id="a", name="A", kind="oauth", automatic=True, enabled=True)]))
     gw = Gateway(transport=lambda req: (_ for _ in ()).throw(ConnectionRefusedError("refused")))
     result = gw.handle("POST", "/v1/messages", {}, b"{}")
-    assert result.error == "no_eligible_profile" and result.error_detail is None
+    assert result.error == "upstream_unreachable"
+    assert "could not reach" in result.error_detail.lower()
+    assert "capacity" not in result.error_detail.lower()
 
 
 def test_capacity_coming_back_is_recorded_and_re_arms_the_announcement(monkeypatch, pool_env):
@@ -1660,7 +1668,7 @@ def test_a_request_with_no_empty_blocks_is_forwarded_byte_for_byte(pool_env):
 # ---------------------------------------------------------------------------
 
 _OK_HEADERS = {"anthropic-ratelimit-unified-5h-utilization": "0.4",
-               "anthropic-ratelimit-unified-5h-reset": "1787191800"}
+               "anthropic-ratelimit-unified-5h-reset": RESET}
 
 
 def _two_profiles(**settings_kwargs):
