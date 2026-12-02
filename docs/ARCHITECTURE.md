@@ -171,9 +171,16 @@ written into `state`.
 - **Reading the model.** Only while a family is spent somewhere, a lane exists, or branch
   identification already parsed the body: the shared parse, else a 4 KB prefix peek, else
   a full parse. An unconstrained pool reads nothing.
-- Steps 1 and 3 and a standing Take over are honoured regardless, with one Activity line
-  per (account, family). A bare 429 still cools down the whole account and requests a
-  usage re-read: it doesn't say which model was refused, and the readback does.
+- Steps 1 and 3 are honoured regardless, with one Activity line per (account, family). A
+  bare 429 still cools down the whole account and requests a usage re-read: it doesn't say
+  which model was refused, and the readback does.
+- **Manual switches.** Take over (`_manual_profile_id`) covers every model except Fable and
+  is held against in-flight requests and the reservation, but not against a spent model: a
+  request whose model the taken-over account has spent routes in its lane. Seeding the Fable
+  lane at the previous account when the take over moves the pointer keeps Fable put. Take
+  over Fable (`take_over_fable`) only moves the Fable lane's pointer and is refused where
+  the readback has Fable spent. A lane commit is compare-and-set against the pointer the
+  request started from, so a turn already in flight cannot undo a switch.
 
 Distribute mode is `grant.distribute OR settings.distribute_sessions_default` — the
 per-session `code --distribute` flag, or the global Settings toggle. OR-ed, never assigned,

@@ -739,7 +739,10 @@ def test_an_explicit_profile_pin_is_honoured_even_when_its_model_is_spent(pool_e
     assert "pinned session" in notes[0]
 
 
-def test_take_over_is_honoured_even_when_its_model_is_spent(pool_env):
+def test_take_over_covers_other_models_and_fable_finds_its_own_room(pool_env):
+    """"Take over" is the other-models button: a spent Fable week on the
+    taken-over account sends Fable to an account with room, and the take over
+    stands for everything else."""
     save_pool(Pool(profiles=[prof("a", priority=1), prof("b", priority=2)]))
     gw = healthy_gateway()
     _serve_model(gw, hdrs(), OPUS)
@@ -747,11 +750,83 @@ def test_take_over_is_honoured_even_when_its_model_is_spent(pool_env):
     _spend_fable_on(gw, "a")
 
     for _ in range(3):
-        assert _serve_model(gw, hdrs(), FABLE).profile_id == "a"
-    assert gw._manual_profile_id == "a", "a spent model is not 'stopped being usable'"
-    notes = [m for t, m in _activity_texts() if t == "A has spent its Fable weekly limit"]
-    assert len(notes) == 1
-    assert "Take over" in notes[0]
+        assert _serve_model(gw, hdrs(), FABLE).profile_id == "b"
+        assert _serve_model(gw, hdrs(), OPUS).profile_id == "a"
+    assert gw._manual_profile_id == "a", "a spent Fable week does not end the take over"
+
+
+def test_take_over_moves_other_models_and_leaves_fable_where_it_was(pool_env):
+    save_pool(Pool(profiles=[prof("a", priority=1), prof("b", priority=2)]))
+    gw = healthy_gateway()
+    assert _serve_model(gw, hdrs(), FABLE).profile_id == "a"
+    assert gw.force_active("b") is True
+
+    assert _serve_model(gw, hdrs(), OPUS).profile_id == "b"
+    assert _serve_model(gw, hdrs(), FABLE).profile_id == "a", "Fable keeps its account and its cache"
+    assert ("B manually taken over", "overrides rotation/threshold; Fable stays on A") in _activity_texts()
+
+
+def test_take_over_lets_a_model_spent_there_fall_to_the_next_account(pool_env):
+    """A switch, not a pin: a model the taken-over account has spent goes to
+    the next account with room, for that request only."""
+    from claude_unlimited.observation import ModelWindow
+    save_pool(Pool(profiles=[prof("a", priority=1), prof("b", priority=2)]))
+    gw = healthy_gateway()
+    _serve_model(gw, hdrs(), SONNET)
+    assert gw.force_active("a") is True
+    with gw._lock:
+        gw._runtime["a"].model_usage = (
+            ModelWindow(name="Opus", percent=100.0, resets_at=datetime(2030, 1, 1, tzinfo=timezone.utc)),)
+
+    assert _serve_model(gw, hdrs(), OPUS).profile_id == "b"
+    assert _serve_model(gw, hdrs(), SONNET).profile_id == "a"
+    assert gw._manual_profile_id == "a"
+
+
+def test_take_over_fable_switches_fable_only_and_falls_through_when_it_runs_out(pool_env):
+    save_pool(Pool(profiles=[prof("a", priority=1), prof("b", priority=2), prof("c", priority=3)]))
+    gw = healthy_gateway()
+    assert _serve_model(gw, hdrs(), OPUS).profile_id == "a"
+    assert gw.take_over_fable("c") is None
+
+    assert _serve_model(gw, hdrs(), FABLE).profile_id == "c"
+    assert _serve_model(gw, hdrs(), OPUS).profile_id == "a", "other models stay where they are"
+    assert ("C manually taken over for Fable",
+            "Fable requests go here until it runs out; other models stay where they are") in _activity_texts()
+
+    # A switch, not a pin: once C's Fable week is spent, Fable moves on its own.
+    _spend_fable_on(gw, "c")
+    assert _serve_model(gw, hdrs(), FABLE).profile_id == "a"
+    assert gw._lane_profile_ids["fable"] == "a"
+
+
+def test_take_over_fable_is_refused_where_the_fable_week_is_spent(pool_env):
+    save_pool(Pool(profiles=[prof("a", priority=1), prof("b", priority=2)]))
+    gw = healthy_gateway()
+    _serve_model(gw, hdrs(), OPUS)
+    _spend_fable_on(gw, "b")
+
+    assert gw.take_over_fable("b") == "B has spent its Fable week."
+    assert gw.take_over_fable("nope") == "No profile with that id."
+    assert "fable" not in gw._lane_profile_ids
+
+
+def test_a_fable_turn_in_flight_does_not_undo_take_over_fable(pool_env):
+    """A long Fable turn that started on the old account finishes after the
+    switch; it must not set the lane back."""
+    from claude_unlimited.gateway import _Route
+    save_pool(Pool(profiles=[prof("a", priority=1), prof("b", priority=2)]))
+    gw = healthy_gateway()
+    _serve_model(gw, hdrs(), OPUS)
+    assert gw.take_over_fable("a") is None
+    in_flight = _Route(lane="fable", start_id="a", is_turn=True)
+
+    assert gw.take_over_fable("b") is None
+    pool = load_pool()
+    gw._commit_route(pool, pool.get("a"), "sticky", in_flight, None, 200)
+
+    assert gw._lane_profile_ids["fable"] == "b"
+    assert _serve_model(gw, hdrs(), FABLE).profile_id == "b"
 
 
 def test_the_pinned_session_note_is_repeated_for_the_next_spent_week(pool_env):

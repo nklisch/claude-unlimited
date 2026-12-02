@@ -1073,6 +1073,28 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"profile": _profile_to_public_dict(profile, runtime_map.get(profile_id))})
             return
 
+        if path.startswith("/api/profiles/") and path.endswith("/take-over-fable"):
+            # "Take over Fable": switches Fable to this Profile, beside "Take
+            # over" above, which now covers every other model. A switch, not a
+            # pin — Fable falls to the next account once this one runs out.
+            # Session state only: nothing is written to the Pool config.
+            profile_id = path.removeprefix("/api/profiles/").removesuffix("/take-over-fable")
+            profile = next((p for p in profile_repo.list_profiles() if p.id == profile_id), None)
+            if profile is None:
+                self._send_json(404, {"error": "not_found", "message": "No profile with that id."})
+                return
+            if not profile.enabled:
+                self._send_json(400, {"error": "disabled",
+                                       "message": "Enable this Profile first — Take over doesn't re-enable it."})
+                return
+            refused = _gateway.take_over_fable(profile_id)
+            if refused is not None:
+                self._send_json(400, {"error": "no_room", "message": refused})
+                return
+            runtime_map = _gateway.runtime_snapshot()
+            self._send_json(200, {"profile": _profile_to_public_dict(profile, runtime_map.get(profile_id))})
+            return
+
         if path.startswith("/api/profiles/") and path.endswith("/credential"):
             # A separate route rather than a PATCH /api/profiles/<id> field,
             # because the secret lives in secret_store, not the Pool config

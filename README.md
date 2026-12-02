@@ -495,11 +495,22 @@ The Profiles page marks the account serving a split-off model (*Serving Fable*),
 Activity says what moved and why ("Fable requests moved B → A", "Other models moved A → B —
 saving A's Fable room").
 
+**Moving them yourself.** A profile's **⋯** menu has two switches, one for each side:
+
+- **Take over Fable** switches Fable requests to that account now. Other models stay where
+  they are. Fable stays there while the account has Fable room, then moves to the next
+  account with room on its own, as it would have anyway. An account whose readback says its
+  Fable week is spent is refused, because the switch would fall straight through.
+- **Take over other models** switches every other model to that account, whatever rotation
+  would have picked, until it reaches its threshold or stops being available, and then the
+  next account takes over. Fable keeps the account it was on. A model with its own weekly
+  limit that is spent on the taken-over account goes to the next account with room.
+
 Whichever way it falls:
 
-- A **pinned session** (`cu code --profile`), a standing **Take over** and **Forced in
-  subagents** are honoured: you named an account, so you get it, and the provider's own
-  limit error with it. One line in Activity says why.
+- A **pinned session** (`cu code --profile`) and **Forced in subagents** are honoured: you
+  named an account, so you get it, and the provider's own limit error with it. One line in
+  Activity says why.
 - A **pinned branch** moves only its spent model's turns, and only when another account
   can actually take them, so each model's cache follows its work.
 - If **no** account has room for the model, the request goes where it would have gone and
@@ -708,8 +719,9 @@ rotates only when the account hits its threshold, runs out, or becomes unavailab
 same rules as a Claude Code session. Give each worker, conversation or job its own id and
 they spread across your pool instead of piling onto one account.
 
-**Take over** — from the dashboard or the HUD — still wins over all of it, and holds every
-request on the account you picked until you release it.
+**Take over** — from the dashboard or the HUD — still wins over all of it for every model
+except Fable, until the account you picked reaches its threshold or stops being available.
+Fable has its own **Take over Fable**.
 
 **Knowing when the pool is free.** To hold a batch job back until nobody is working, read
 `GET /api/status`:
@@ -918,7 +930,7 @@ the old `CapacityWidget.app`, the name it had before, keeping your saved positio
   session line — while it is serving, how many agents are on it and for how long; otherwise when
   it was last used. Under that, the model and project of its latest request (a Codex account
   shows the Claude model it translated, e.g. `opus-5 → gpt-5.6-terra`).
-- Right-click (or Control-click) a profile to **Take over**, to **Enable** or **Disable** it, or
+- Right-click (or Control-click) a profile to **Take over** (every model except Fable), to **Enable** or **Disable** it, or
   to choose whether its percentage shows the **5-hour** or the **weekly** window (**Percentage
   shows**). The choice is remembered per profile; a window the provider does not report is greyed
   out, and the detail card marks the meter the percentage is showing.

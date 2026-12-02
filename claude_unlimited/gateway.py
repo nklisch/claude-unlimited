@@ -38,6 +38,7 @@ from .proxy import build_upstream_request, filter_response_headers, request_mode
 from .router import (
     PoolSnapshot,
     ProfileRuntime,
+    FABLE_MODEL_ID,
     ProfileState,
     RequestFit,
     RoutingDecision,
@@ -955,14 +956,15 @@ class Gateway:
         # in_flight_ids() ignores an entry older than _IN_FLIGHT_MAX_SECONDS so
         # such a slot self-heals; no legitimate single request runs that long.
         # "Take over" — held until another Take Over or until the Profile
-        # stops being ELIGIBLE (see _manual_choice).
+        # stops being ELIGIBLE (see _manual_choice). It covers every model
+        # except Fable; "Take over Fable" moves the Fable lane instead.
         self._manual_profile_id: Optional[str] = None
         # One credential-check worker at a time (see _schedule_credential_checks).
         self._credential_check_running = False
         self._in_flight_since: dict[str, float] = {}
         # (profile_id, model family) pairs whose spent model has already been
         # noted in Activity for a request served there ANYWAY — a pin that is
-        # honoured (--profile, Take over, forced-in-subagents) or a pool with
+        # honoured (--profile, forced-in-subagents) or a pool with
         # nowhere else to go. A pinned session retries on every turn; one line
         # per account per spent model is information, one per request is a
         # flood. Forgotten the moment that model is no longer spent there, so
@@ -1418,7 +1420,7 @@ class Gateway:
                     decision = self._branch_decision(
                         pool, snapshot, now, route_branch, is_subagent, parent_agent_id,
                         attempted, distribute, may_create_pin, moves=branch_moves,
-                        app_pinned=app_pinned, fit=route_fit)
+                        app_pinned=app_pinned, fit=route_fit, lane=lane)
             branch_routed = decision.reason in _BRANCH_ROUTED_REASONS
             for from_id, to_id, why in branch_moves:
                 self._record_branch_move(pool, from_id, to_id, why)
@@ -2466,6 +2468,14 @@ class Gateway:
             # the same second. The override stands until the user takes over
             # something else, or this Profile stops being usable.
             self._manual_profile_id = profile_id
+            # "Take over" moves every model except Fable, which has its own
+            # button. Fable keeps the account it was on — a lane is seeded
+            # there when it has none — so taking over other models never drags
+            # Fable, and its prompt cache, along.
+            fable = fable_bucket().lower()
+            if previous_profile_id and previous_profile_id != profile_id:
+                self._lane_profile_ids.setdefault(fable, previous_profile_id)
+            fable_id = self._lane_profile_ids.get(fable)
             # Take Over is an explicit "I'm on THIS one now" — clear the
             # profile it moved away from so it doesn't keep showing "Used now"
             # for the rest of its grace window (in_flight_ids()), exactly as a
@@ -2475,9 +2485,49 @@ class Gateway:
             if previous_profile_id and previous_profile_id != profile_id:
                 self._last_active.pop(previous_profile_id, None)
         self._persist()
-        activity.record("rotation", f"{profile.name} manually taken over",
-                         meta="overrides rotation/threshold")
+        meta = "overrides rotation/threshold"
+        if fable_id is not None and fable_id != profile_id:
+            meta += f"; {fable_bucket()} stays on {self._profile_name(pool, fable_id)}"
+        activity.record("rotation", f"{profile.name} manually taken over", meta=meta)
         return True
+
+    def take_over_fable(self, profile_id: str) -> Optional[str]:
+        """The Dashboard's "Take over Fable": switch Fable to this Profile now;
+        every other model stays where it is. A switch, not a pin: the Fable
+        lane's pointer moves here, and from then on Fable routes as it always
+        does — it stays while this account is usable and has Fable room, and
+        falls to the next account with room once it runs out. None on
+        success, else why it was refused, in words the Dashboard shows.
+
+        Refused when the readback already says this account has spent its
+        Fable week: the switch would fall straight through. Otherwise the live
+        state is reset to ELIGIBLE exactly as "Take over" does — a deliberate
+        switch is tried right now, and the next real response says whether
+        the account is usable."""
+        label = fable_bucket()
+        family = label.lower()
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            pool = load_pool()
+            profile = pool.get(profile_id)
+            if profile is None:
+                return "No profile with that id."
+            if not profile.enabled:
+                return "Enable this Profile first — Take over doesn't re-enable it."
+            snapshot = self._sync_snapshot(pool)
+            self._runtime = {rt.profile_id: rt for rt in snapshot.profiles}
+            rt = self._runtime.get(profile_id)
+            if rt is None:
+                return "No profile with that id."
+            if profile_id in _no_room([rt], label, _codex_targets(pool, FABLE_MODEL_ID), now):
+                return f"{profile.name} has spent its {label} week."
+            self._runtime[profile_id] = replace(rt, state=ProfileState.ELIGIBLE,
+                                                  cooldown_until=None, resets_at=None)
+            self._lane_profile_ids[family] = profile_id
+            self._lane_served.add(family)
+        activity.record("rotation", f"{profile.name} manually taken over for {label}",
+                         meta=f"{label} requests go here until it runs out; other models stay where they are")
+        return None
 
     _MAX_REJECTED_MODELS = 64
 
@@ -2639,7 +2689,13 @@ class Gateway:
         if not route.is_turn or status >= 400:
             return
         with self._lock:
-            before = self._lane_profile_ids.get(route.lane) or route.start_id
+            pointer = self._lane_profile_ids.get(route.lane)
+            if pointer is not None and route.start_id is not None and pointer != route.start_id:
+                # The lane moved while this request was in flight — "Take
+                # over Fable", or another request that moved it first. A
+                # request routed from the old pointer must not set it back.
+                return
+            before = pointer or route.start_id
             self._lane_profile_ids[route.lane] = profile.id
             self._lane_served.add(route.lane)
             before_rt = self._runtime.get(before) if before else None
@@ -3097,26 +3153,34 @@ class Gateway:
 
     def _manual_choice(self, pool: Pool, snapshot: PoolSnapshot, now: datetime,
                        fit: Optional[RequestFit] = None,
-                       exclude: frozenset = frozenset()) -> RoutingDecision:
+                       exclude: frozenset = frozenset(),
+                       lane: Optional[str] = None) -> RoutingDecision:
         """Global (non-branch) routing: a standing "Take over" wins over the
         rotation pointer while its Profile is still ELIGIBLE; otherwise this is
         the unchanged sticky choose(). Cleared as soon as that Profile stops
-        being usable, so a manual override can never strand the pool."""
+        being usable, so a manual override can never strand the pool.
+
+        "Take over" covers every model except Fable, which has its own switch
+        ("Take over Fable" moves the Fable lane's pointer, see
+        take_over_fable): a Fable request in its lane routes automatically.
+        A model the taken-over account's readback says is spent there falls
+        to the next account with room, as a switch would — that request only;
+        the take over stands for everything else.
+
+        The take over is HELD, not just a pointer move, for two reasons that
+        would otherwise undo it at once: requests already in flight finish
+        and set the pointer back, and the Fable reservation moves other
+        models off an account with Fable room."""
         manual = self._manual_profile_id
-        if manual is not None:
+        if manual is not None and lane != fable_bucket().lower():
             chosen = next((rt for rt in snapshot.profiles if rt.profile_id == manual), None)
             if chosen is not None and chosen.state == ProfileState.ELIGIBLE:
+                if not has_room(chosen, fit):
+                    return choose(snapshot, now, fit, exclude=exclude)
                 if not fits(chosen, fit):
                     # Honoured, not substituted — but not sent either (see
                     # _forced_decision): the client is asked to compact.
                     return RoutingDecision(profile_id=None, reason="no_profile_fits_request")
-                # A standing "Take over" is honoured even when that account
-                # has no room for this model: the user named it. They get the
-                # provider's own error, not a silent substitution — and one
-                # Activity line saying so.
-                if not has_room(chosen, fit):
-                    self._note_model_limit_served_anyway(pool, manual, fit,
-                                                         "Take over — served anyway, not rotated")
                 return RoutingDecision(profile_id=manual, reason="manual_override")
             self._manual_profile_id = None
         return choose(snapshot, now, fit, exclude=exclude)
@@ -3148,7 +3212,8 @@ class Gateway:
                          is_subagent: bool, parent_agent_id: Optional[str], attempted: set,
                          distribute: bool, may_create_pin: bool,
                          moves: Optional[list] = None, app_pinned: bool = False,
-                         fit: Optional[RequestFit] = None) -> RoutingDecision:
+                         fit: Optional[RequestFit] = None,
+                         lane: Optional[str] = None) -> RoutingDecision:
         """Routing for per-branch modes, in precedence order. Falls through to
         the unchanged global sticky `choose()` whenever neither mode applies —
         so a non-Claude-Code client, or an unidentifiable request, behaves
@@ -3161,7 +3226,7 @@ class Gateway:
         distribute = distribute or pool.settings.distribute_sessions_default
         forced_profile = self._forced_subagent_profile(pool) if is_subagent else None
         if key is None or not (distribute or app_pinned or forced_profile is not None):
-            return self._manual_choice(pool, snapshot, now, fit, exclude=frozenset(attempted))
+            return self._manual_choice(pool, snapshot, now, fit, exclude=frozenset(attempted), lane=lane)
 
         def held_by_forced(pin_key: tuple) -> bool:
             pin = self._branch_pins.get(pin_key)

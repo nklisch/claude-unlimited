@@ -1309,7 +1309,7 @@ function modelLanesOf(p) {
 }
 function laneTag(p) {
   return modelLanesOf(p).map((bucket) =>
-    `<span class="live-agents-pill" title="${esc(t('profiles.lane_tag_title').replace('{model}', bucket))}">${esc(t('profiles.lane_tag').replace('{model}', bucket))}</span>`).join('');
+    `<span class="live-agents-pill" title="${esc(t('profiles.lane_tag_title').replace(/\{model\}/g, bucket))}">${esc(t('profiles.lane_tag').replace('{model}', bucket))}</span>`).join('');
 }
 
 // How many Claude Code agents (main agents and subagents) are pinned to this
@@ -1964,6 +1964,7 @@ function openProfileKebabMenu(anchorBtn, profileId) {
     { icon: '<path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/>', label: t('profiles.menu_fetch_info'), action: 'fetch_info' },
     { divider: true },
     { icon: '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8Z"/>', label: t('profiles.menu_take_over'), action: 'take_over', title: t('profiles.take_over_tooltip') },
+    { icon: '<path d="M12 3l2.4 5.6L20 11l-5.6 2.4L12 19l-2.4-5.6L4 11l5.6-2.4L12 3Z"/>', label: t('profiles.menu_take_over_fable'), action: 'take_over_fable', title: t('profiles.take_over_fable_tooltip') },
     { icon: '<circle cx="12" cy="5" r="2"/><path d="M12 7v3M6 21v-3a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v3"/><circle cx="6" cy="21" r="1"/><circle cx="18" cy="21" r="1"/>',
       label: profile.forced_for_subagents ? t('profiles.menu_unforce_subagents') : t('profiles.menu_force_subagents'),
       action: 'forced_subagents',
@@ -2005,9 +2006,23 @@ function openProfileKebabMenu(anchorBtn, profileId) {
         try {
           await api(`/api/profiles/${profileId}/take-over`, { method: 'POST' });
           showToast('success', t('toast.take_over_ok'), profile.name);
+          await loadStatus();
           await loadProfilesTable();
           await loadProfiles();
         } catch (err) {
+          showToast('error', t('toast.take_over_failed'), err.message);
+        }
+      }
+      if (action === 'take_over_fable') {
+        try {
+          await api(`/api/profiles/${profileId}/take-over-fable`, { method: 'POST' });
+          showToast('success', t('toast.take_over_fable_ok'), profile.name);
+          await loadStatus();
+          await loadProfilesTable();
+          await loadProfiles();
+        } catch (err) {
+          // The usual refusal is an account whose Fable week is spent; the
+          // daemon's message says so, so show it verbatim.
           showToast('error', t('toast.take_over_failed'), err.message);
         }
       }

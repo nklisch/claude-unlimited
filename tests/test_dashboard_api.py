@@ -253,6 +253,41 @@ def test_status_lists_only_model_lanes_split_off_the_current_account(running_ser
     assert body["model_lanes"] == []
 
 
+def test_take_over_fable_switches_fable_and_shows_on_status(running_server):
+    base, token = running_server
+    headers = {"X-CSRF-Token": token, "Content-Type": "application/json"}
+    form = {"kind": "api", "switch_threshold": 98, "automatic": True, "auth_mode": "api_key",
+            "forced_for_subagents": False}
+    status, body = _request(f"{base}/api/profiles", "POST",
+                            {**form, "credential": "sk-ant-api-11111111", "name": "Fable home", "priority": 1},
+                            headers=headers)
+    assert status == 201, body
+    fable_id = body["profile"]["id"]
+    status, body = _request(f"{base}/api/profiles", "POST",
+                            {**form, "credential": "sk-ant-api-22222222", "name": "Off", "priority": 2},
+                            headers=headers)
+    off_id = body["profile"]["id"]
+    _request(f"{base}/api/profiles/{off_id}", "PATCH", {"enabled": False}, headers=headers)
+    gw = daemon._gateway
+    try:
+        status, _ = _request(f"{base}/api/profiles/{fable_id}/take-over-fable", "POST", {})
+        assert status == 403, "needs the CSRF token like every other write"
+
+        status, body = _request(f"{base}/api/profiles/{fable_id}/take-over-fable", "POST", {}, headers=headers)
+        assert status == 200, body
+        status, body = _request(f"{base}/api/status")
+        assert body["model_lanes"] == [{"bucket": "Fable", "profile_id": fable_id, "profile_name": "Fable home"}]
+
+        status, body = _request(f"{base}/api/profiles/{off_id}/take-over-fable", "POST", {}, headers=headers)
+        assert status == 400 and body["error"] == "disabled"
+        status, body = _request(f"{base}/api/profiles/nope/take-over-fable", "POST", {}, headers=headers)
+        assert status == 404
+    finally:
+        with gw._lock:
+            gw._lane_profile_ids.clear()
+            gw._lane_served.clear()
+
+
 def test_presence_needs_csrf_and_marks_the_user_active(running_server, monkeypatch, tmp_path):
     import claude_unlimited.usage_probe as usage_probe
     scheduler = usage_probe.Scheduler(state_file=tmp_path / "ups.json")
